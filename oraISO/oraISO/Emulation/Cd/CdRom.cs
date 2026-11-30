@@ -128,6 +128,11 @@ namespace oraISO.Emulation.Cd
 
         private void LoadDataFifo()
         {
+            // BFRD dapat diminta lebih dari sekali untuk sektor yang sama
+            // (BIOS biasanya membaca header 12 byte lalu payload 2048 byte).
+            // Jangan mengulang FIFO ke awal jika masih ada data yang belum dibaca.
+            if (_dataPos < _dataLen) return;
+
             int off = (_mode & 0x20) != 0 ? 12 : 24;
             Array.Copy(_sector, off, _data, 0, _sectorSize);
             _dataPos = 0;
@@ -389,6 +394,8 @@ namespace oraISO.Emulation.Cd
 
             _disc.ReadRaw(_curLba, _sector);
             _curLba++;
+            _dataPos = 0;
+            _dataLen = 0;
 
             // XA-ADPCM (suara) belum didukung: sektor audio dilewati tanpa interrupt
             bool xaAudio = (_mode & 0x40) != 0 && (_sector[18] & 0x04) != 0;

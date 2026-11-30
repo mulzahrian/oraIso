@@ -6,8 +6,8 @@ namespace oraISO.Emulation.Cpu
     /// <summary>
     /// Geometry Transformation Engine (COP2) - IMPLEMENTASI PARSIAL.
     /// Register data/control lengkap, command yang ada: RTPS, RTPT, NCLIP, AVSZ3, AVSZ4,
-    /// MVMVA, SQR, OP, GPF, GPL. Flag overflow belum dihitung dan pembagi RTPS memakai
-    /// pembagian biasa (bukan tabel UNR). Command lain (NCS, NCCS, DPCS, dst.) belum ada.
+    /// MVMVA, NCDS, SQR, OP, GPF, GPL. Flag overflow belum dihitung dan pembagi RTPS memakai
+    /// pembagian biasa (bukan tabel UNR). Command warna lain (NCS, NCCS, DPCS, dst.) belum ada.
     /// Cukup untuk game 2D dan BIOS; game 3D berat perlu GTE yang dilengkapi.
     /// </summary>
     public sealed class Gte
@@ -160,6 +160,7 @@ namespace oraISO.Emulation.Cpu
                 case 0x2D: Avsz(3); break;
                 case 0x2E: Avsz(4); break;
                 case 0x12: Mvmva(cmd, sf, lm); break;
+                case 0x13: Ncds(sf, lm); break;
                 case 0x28: Sqr(sf, lm); break;
                 case 0x0C: Op(sf, lm); break;
                 case 0x3D: Gpf(sf, lm, false); break;
@@ -168,6 +169,55 @@ namespace oraISO.Emulation.Cpu
                     Log.Once("GTE command belum diimplementasi: " + (cmd & 0x3F).ToString("X2"));
                     break;
             }
+        }
+
+        // NCDS: normal color + depth cue, satu vector normal (V0).
+        // Tahapnya adalah light matrix -> color matrix/background -> warna vertex
+        // -> interpolasi far color berdasarkan IR0.
+        private void Ncds(int sf, bool lm)
+        {
+            long vx = (short)_d[0];
+            long vy = (short)(_d[0] >> 16);
+            long vz = (short)_d[1];
+
+            // Lighting: LLM * V0
+            long l1 = Mat(8, 0, 0) * vx + Mat(8, 0, 1) * vy + Mat(8, 0, 2) * vz;
+            long l2 = Mat(8, 1, 0) * vx + Mat(8, 1, 1) * vy + Mat(8, 1, 2) * vz;
+            long l3 = Mat(8, 2, 0) * vx + Mat(8, 2, 1) * vy + Mat(8, 2, 2) * vz;
+            l1 >>= sf; l2 >>= sf; l3 >>= sf;
+            SetMac(1, l1); SetMac(2, l2); SetMac(3, l3);
+            SetIr(1, l1, lm); SetIr(2, l2, lm); SetIr(3, l3, lm);
+
+            // Color calculation: BK + LCM * IR
+            long c1 = ((long)(int)_c[13] << 12) + Mat(16, 0, 0) * Ir(1) + Mat(16, 0, 1) * Ir(2) + Mat(16, 0, 2) * Ir(3);
+            long c2 = ((long)(int)_c[14] << 12) + Mat(16, 1, 0) * Ir(1) + Mat(16, 1, 1) * Ir(2) + Mat(16, 1, 2) * Ir(3);
+            long c3 = ((long)(int)_c[15] << 12) + Mat(16, 2, 0) * Ir(1) + Mat(16, 2, 1) * Ir(2) + Mat(16, 2, 2) * Ir(3);
+            c1 >>= sf; c2 >>= sf; c3 >>= sf;
+            SetMac(1, c1); SetMac(2, c2); SetMac(3, c3);
+            SetIr(1, c1, lm); SetIr(2, c2, lm); SetIr(3, c3, lm);
+
+            // Apply the primary RGB color, then depth-cue toward FC using IR0.
+            int r = (int)(_d[6] & 0xFF);
+            int g = (int)((_d[6] >> 8) & 0xFF);
+            int b = (int)((_d[6] >> 16) & 0xFF);
+            long ir0 = (short)_d[8];
+            long m1 = ((long)r * Ir(1)) << 4;
+            long m2 = ((long)g * Ir(2)) << 4;
+            long m3 = ((long)b * Ir(3)) << 4;
+            m1 += (((long)(int)_c[21] - m1) * ir0) >> 12;
+            m2 += (((long)(int)_c[22] - m2) * ir0) >> 12;
+            m3 += (((long)(int)_c[23] - m3) * ir0) >> 12;
+            m1 >>= sf; m2 >>= sf; m3 >>= sf;
+            SetMac(1, m1); SetMac(2, m2); SetMac(3, m3);
+            SetIr(1, m1, lm); SetIr(2, m2, lm); SetIr(3, m3, lm);
+
+            _d[20] = _d[21];
+            _d[21] = _d[22];
+            uint code = _d[6] & 0xFF000000u;
+            uint cr = (uint)Clamp((int)_d[25] >> 4, 0, 255);
+            uint cg = (uint)Clamp((int)_d[26] >> 4, 0, 255);
+            uint cb = (uint)Clamp((int)_d[27] >> 4, 0, 255);
+            _d[22] = cr | (cg << 8) | (cb << 16) | code;
         }
 
         private void Rtps(int v, int sf, bool lm)
