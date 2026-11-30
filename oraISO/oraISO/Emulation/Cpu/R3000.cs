@@ -102,7 +102,7 @@ namespace oraISO.Emulation.Cpu
 
         private void Exception(uint code, uint cop)
         {
-            uint handler = (Sr & 0x00400000) != 0 ? 0xBFC00180u : 0x80000180u;
+            uint handler = (Sr & 0x00400000) != 0 ? 0xBFC00180u : 0x80000080u;
             Sr = (Sr & ~0x3Fu) | ((Sr << 2) & 0x3Fu);
             Cause = (Cause & ~0x7Cu & ~0x30000000u) | (code << 2) | (cop << 28);
             if (_inDelaySlot)
