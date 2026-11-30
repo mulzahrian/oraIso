@@ -14,7 +14,7 @@ namespace oraISO.Emulation
     /// Menyatukan semua komponen: CPU, bus, GPU, DMA, CD-ROM, timer, pad.
     /// RunFrame() menjalankan emulasi sekitar satu frame video (263 scanline).
     /// </summary>
-    public sealed class Emulator
+    public sealed class Emulator : IDisposable
     {
         private const int CyclesPerInstruction = 2;
         private const int BatchInstructions = 64;
@@ -37,16 +37,23 @@ namespace oraISO.Emulation
         public long FrameCount { get; private set; }
         public string BootStatus { get; private set; }
 
+        public void Dispose()
+        {
+            Bus.Spu.Dispose();
+            if (_disc != null) _disc.Dispose();
+            _disc = null;
+        }
+
         public Emulator()
         {
             var irq = new InterruptController();
             Bus.Irq = irq;
             Bus.Gpu = Gpu = new Gpu(irq);
             Bus.Dma = new Dma(Bus);
-            Bus.CdRom = new CdRom(irq);
+            Bus.Spu = new Spu();
+            Bus.CdRom = new CdRom(irq, Bus.Spu);
             Bus.Timers = new Timers(irq);
             Bus.Pad = Pad = new Pad(irq);
-            Bus.Spu = new Spu();
             Bus.Mdec = new Mdec();
             Cpu = new R3000(Bus, new Gte());
             BootStatus = "Belum mulai";
@@ -131,6 +138,7 @@ namespace oraISO.Emulation
 
             Bus.Timers.Tick(cycles, hblanks, Gpu.DotDivider);
             Bus.CdRom.Tick(cycles);
+            Bus.Spu.Tick(cycles);
             Pad.Tick(cycles);
             return frameDone;
         }

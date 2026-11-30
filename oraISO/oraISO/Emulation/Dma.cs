@@ -165,11 +165,19 @@
                     }
                     break;
 
-                case 1: // MDEC out / SPU / PIO belum diimplementasi: langsung selesai
+                case 1: // MDEC out / PIO belum diimplementasi: langsung selesai
                 case 0:
-                case 4:
                 case 5:
                 default:
+                    break;
+
+                case 4: // SPU: RAM -> SPU atau SPU -> RAM
+                    for (int i = 0; i < words; i++)
+                    {
+                        if (fromRam) _bus.Spu.WriteDmaWord(ReadRam(addr));
+                        else WriteRam(addr, _bus.Spu.ReadDmaWord());
+                        addr = (addr + step) & 0x1FFFFC;
+                    }
                     break;
             }
 

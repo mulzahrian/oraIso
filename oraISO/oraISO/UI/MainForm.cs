@@ -29,8 +29,8 @@ namespace oraISO.UI
         private static readonly Dictionary<Keys, int> KeyMap = new Dictionary<Keys, int>
         {
             { Keys.Up, 4 }, { Keys.Right, 5 }, { Keys.Down, 6 }, { Keys.Left, 7 },
-            { Keys.Z, 14 }, { Keys.X, 13 }, { Keys.A, 15 }, { Keys.S, 12 },
-            { Keys.Q, 10 }, { Keys.W, 11 }, { Keys.E, 8 }, { Keys.R, 9 },
+            { Keys.W, 14 }, { Keys.A, 13 }, { Keys.S, 15 }, { Keys.D, 12 },
+            { Keys.Q, 10 }, { Keys.E, 11 }, { Keys.X, 8 }, { Keys.C, 9 },
             { Keys.Enter, 3 }, { Keys.Space, 3 }, { Keys.Back, 0 }
         };
 
@@ -53,6 +53,7 @@ namespace oraISO.UI
 
         public MainForm()
         {
+            ApplyKeyboardBindings();
             Text = "oraISO - PS1 Emulator (eksperimental)";
             ClientSize = new Size(640, 480 + 48 + 78);
             MinimumSize = new Size(400, 418);
@@ -128,17 +129,22 @@ namespace oraISO.UI
             emu.DropDownItems.Add(_miFastBoot);
             emu.DropDownItems.Add(_miLimit);
 
+            var settings = new ToolStripMenuItem("&Setting");
+            settings.DropDownItems.Add("&Keyboard Setting...", null, (s, e) => OpenKeyboardSettings());
+
             var help = new ToolStripMenuItem("&Bantuan");
             help.DropDownItems.Add("&Kontrol keyboard...", null, (s, e) => MessageBox.Show(this,
-                "Arrow = D-Pad\nZ = Cross (X)\nX = Circle\nA = Square\nS = Triangle\n" +
-                "Q / W = L1 / R1\nE / R = L2 / R2\nEnter = Start\nBackspace = Select\n\n" +
+                "Arrow = D-Pad\nW = Cross (X)\nA = Circle\nS = Square\nD = Triangle\n" +
+                "Q / E = L1 / R1\nX / C = L2 / R2\nEnter = Start\nBackspace = Select\n\n" +
                 "F5 = Mulai/Reset, F6 = Pause", "Kontrol"));
 
             menu.Items.Add(file);
             menu.Items.Add(emu);
+            menu.Items.Add(settings);
             menu.Items.Add(help);
             StyleMenuItem(file);
             StyleMenuItem(emu);
+            StyleMenuItem(settings);
             StyleMenuItem(help);
             MainMenuStrip = menu;
             _menu = menu;
@@ -362,6 +368,50 @@ namespace oraISO.UI
             }
         }
 
+        private void OpenKeyboardSettings()
+        {
+            using (var form = new KeyboardSettingsForm(AppSettings.KeyboardBindings))
+            {
+                if (form.ShowDialog(this) != DialogResult.OK) return;
+                AppSettings.KeyboardBindings = form.Bindings;
+                ApplyKeyboardBindings();
+                AppSettings.Save();
+            }
+        }
+
+        private static void ApplyKeyboardBindings()
+        {
+            KeyMap.Clear();
+            foreach (var binding in AppSettings.KeyboardBindings)
+            {
+                int bit = ButtonBit(binding.Key);
+                if (bit >= 0 && binding.Value != Keys.None)
+                    KeyMap[binding.Value] = bit;
+            }
+        }
+
+        private static int ButtonBit(string action)
+        {
+            switch (action)
+            {
+                case "Select": return 0;
+                case "Start": return 3;
+                case "Up": return 4;
+                case "Right": return 5;
+                case "Down": return 6;
+                case "Left": return 7;
+                case "L2": return 8;
+                case "R2": return 9;
+                case "L1": return 10;
+                case "R1": return 11;
+                case "Triangle": return 12;
+                case "Circle": return 13;
+                case "Cross": return 14;
+                case "Square": return 15;
+                default: return -1;
+            }
+        }
+
         // ------------------------------------------------------------ emulation thread
 
         private void StartEmulation()
@@ -409,6 +459,11 @@ namespace oraISO.UI
             {
                 _thread.Join(2000);
                 _thread = null;
+            }
+            if (_emu != null)
+            {
+                _emu.Dispose();
+                _emu = null;
             }
         }
 
@@ -492,7 +547,7 @@ namespace oraISO.UI
         {
             // Message filter hanya menerima pesan milik aplikasi ini; jangan
             // bergantung pada ActiveForm karena fokus bisa berada di display/menu.
-            if ((m.Msg == WM_KEYDOWN || m.Msg == WM_KEYUP) && _emu != null)
+            if ((m.Msg == WM_KEYDOWN || m.Msg == WM_KEYUP) && _emu != null && !(Form.ActiveForm is KeyboardSettingsForm))
             {
                 Keys key = (Keys)(int)m.WParam;
                 int bit;
