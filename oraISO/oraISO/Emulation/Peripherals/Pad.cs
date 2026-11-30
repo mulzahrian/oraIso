@@ -14,6 +14,8 @@
         private byte _rx = 0xFF;
         private bool _rxReady;
         private bool _irqFlag;
+        private bool _ack;
+        private int _ackPulse;
         private uint _mode;
         private uint _ctrl;
         private uint _baud;
@@ -39,7 +41,7 @@
                     _rxReady = false;
                     return v;
                 case 0x44:
-                    return 0x5u | (_rxReady ? 0x2u : 0u) | (_irqFlag ? 0x200u : 0u);
+                    return 0x5u | (_rxReady ? 0x2u : 0u) | (_ack ? 0x80u : 0u) | (_irqFlag ? 0x200u : 0u);
                 case 0x48: return _mode;
                 case 0x4A: return _ctrl;
                 case 0x4E: return _baud;
@@ -64,6 +66,8 @@
                         _state = 0;
                         _rxReady = false;
                         _irqFlag = false;
+                        _ack = false;
+                        _ackPulse = 0;
                         _ctrl = 0;
                         _ackTimer = 0;
                     }
@@ -83,6 +87,9 @@
         private void Transmit(byte b)
         {
             if ((_ctrl & 0x2) == 0) return;
+
+            _ack = false;
+            _ackPulse = 0;
 
             if ((_ctrl & 0x2000) != 0)   // port 2: tidak ada device
             {
@@ -128,14 +135,34 @@
 
         public void Tick(int cycles)
         {
-            if (_ackTimer <= 0) return;
-            _ackTimer -= cycles;
-            if (_ackTimer > 0) return;
-            _ackTimer = 0;
-            if ((_ctrl & 0x1000) != 0)       // ACK interrupt enable
+            if (_ackTimer > 0)
             {
-                _irqFlag = true;
-                _irq.Raise(InterruptController.Pad);
+                _ackTimer -= cycles;
+                if (_ackTimer <= 0)
+                {
+                    _ackTimer = 0;
+                    _ack = true;
+                    _ackPulse = 100;
+                    if ((_ctrl & 0x1000) != 0)       // ACK interrupt enable
+                    {
+                        _irqFlag = true;
+                        _irq.Raise(InterruptController.Pad);
+                    }
+                }
+                return;
+            }
+
+            TickAckPulse(cycles);
+        }
+
+        private void TickAckPulse(int cycles)
+        {
+            if (!_ack) return;
+            _ackPulse -= cycles;
+            if (_ackPulse <= 0)
+            {
+                _ackPulse = 0;
+                _ack = false;
             }
         }
     }

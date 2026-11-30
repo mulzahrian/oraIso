@@ -23,7 +23,7 @@ namespace oraISO.UI
             { Keys.Up, 4 }, { Keys.Right, 5 }, { Keys.Down, 6 }, { Keys.Left, 7 },
             { Keys.Z, 14 }, { Keys.X, 13 }, { Keys.A, 15 }, { Keys.S, 12 },
             { Keys.Q, 10 }, { Keys.W, 11 }, { Keys.E, 8 }, { Keys.R, 9 },
-            { Keys.Enter, 3 }, { Keys.Back, 0 }
+            { Keys.Enter, 3 }, { Keys.Space, 3 }, { Keys.Back, 0 }
         };
 
         private readonly DisplayPanel _display = new DisplayPanel();
@@ -124,7 +124,7 @@ namespace oraISO.UI
             using (var dlg = new OpenFileDialog())
             {
                 dlg.Title = "Pilih image game PS1";
-                dlg.Filter = "Image disc (*.iso;*.bin;*.img)|*.iso;*.bin;*.img|Semua file (*.*)|*.*";
+                dlg.Filter = "Image disc (*.iso;*.bin;*.img;*.cue)|*.iso;*.bin;*.img;*.cue|Semua file (*.*)|*.*";
                 if (dlg.ShowDialog(this) == DialogResult.OK)
                 {
                     AppSettings.LastIso = dlg.FileName;
@@ -262,7 +262,9 @@ namespace oraISO.UI
 
         public bool PreFilterMessage(ref Message m)
         {
-            if ((m.Msg == WM_KEYDOWN || m.Msg == WM_KEYUP) && ActiveForm == this && _emu != null)
+            // Message filter hanya menerima pesan milik aplikasi ini; jangan
+            // bergantung pada ActiveForm karena fokus bisa berada di display/menu.
+            if ((m.Msg == WM_KEYDOWN || m.Msg == WM_KEYUP) && _emu != null)
             {
                 Keys key = (Keys)(int)m.WParam;
                 int bit;
