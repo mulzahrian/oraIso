@@ -165,11 +165,33 @@
                     }
                     break;
 
-                case 1: // MDEC out / SPU / PIO belum diimplementasi: langsung selesai
-                case 0:
-                case 4:
+                case 0: // MDEC input: RAM -> MDEC
+                    for (int i = 0; i < words; i++)
+                    {
+                        _bus.Mdec.WriteDmaWord(ReadRam(addr));
+                        addr = (addr + step) & 0x1FFFFC;
+                    }
+                    break;
+
+                case 1: // MDEC output: MDEC -> RAM
+                    for (int i = 0; i < words; i++)
+                    {
+                        WriteRam(addr, _bus.Mdec.ReadData());
+                        addr = (addr + step) & 0x1FFFFC;
+                    }
+                    break;
+
                 case 5:
                 default:
+                    break;
+
+                case 4: // SPU: RAM -> SPU atau SPU -> RAM
+                    for (int i = 0; i < words; i++)
+                    {
+                        if (fromRam) _bus.Spu.WriteDmaWord(ReadRam(addr));
+                        else WriteRam(addr, _bus.Spu.ReadDmaWord());
+                        addr = (addr + step) & 0x1FFFFC;
+                    }
                     break;
             }
 

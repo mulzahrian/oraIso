@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using oraISO.Emulation.Peripherals;
 using oraISO.Infrastructure;
 
 namespace oraISO.Emulation.Cd
@@ -7,7 +8,7 @@ namespace oraISO.Emulation.Cd
     /// <summary>
     /// Controller CD-ROM PS1 (0x1F801800..03). Mendukung command utama untuk boot dan membaca data:
     /// Getstat, Setloc, ReadN/ReadS, Pause, Init, Setmode, GetID, SeekL/P, Test, GetTN/TD, dll.
-    /// XA-ADPCM (suara) diabaikan: sektor audio XA dilewati.
+    /// Audio XA 4-bit dasar diteruskan ke input CD pada SPU.
     /// </summary>
     public sealed class CdRom
     {
@@ -26,6 +27,7 @@ namespace oraISO.Emulation.Cd
         private const int SectorDelayDouble = 225792;   // 33868800 / 150
 
         private readonly InterruptController _irq;
+        private readonly Spu _spu;
         private DiscImage _disc;
         private string _region = "SCEA";
 
@@ -54,10 +56,15 @@ namespace oraISO.Emulation.Cd
         private int _dataPos;
         private int _dataLen;
         private int _sectorSize = 0x800;
+        private int _xaLeft1;
+        private int _xaLeft2;
+        private int _xaRight1;
+        private int _xaRight2;
 
-        public CdRom(InterruptController irq)
+        public CdRom(InterruptController irq, Spu spu)
         {
             _irq = irq;
+            _spu = spu;
         }
 
         public void Insert(DiscImage disc, string region)
@@ -397,12 +404,96 @@ namespace oraISO.Emulation.Cd
             _dataPos = 0;
             _dataLen = 0;
 
-            // XA-ADPCM (suara) belum didukung: sektor audio dilewati tanpa interrupt
+            // XA audio dikirim langsung ke mixer SPU, bukan ke FIFO data CPU.
             bool xaAudio = (_mode & 0x40) != 0 && (_sector[18] & 0x04) != 0;
-            if (xaAudio) return;
+            if (xaAudio)
+            {
+                DecodeXaSector();
+                // Audio XA masuk langsung ke mixer SPU. Sektor audio tidak
+                // dikirim sebagai INT1/data FIFO; hanya sektor data berikutnya
+                // yang membangunkan CPU CD-ROM.
+                return;
+            }
 
             _sectorSize = (_mode & 0x20) != 0 ? 0x924 : 0x800;
             Deliver(1, new byte[] { Stat() });
         }
+
+        private void DecodeXaSector()
+        {
+            byte coding = _sector[19];
+            if ((coding & 0x30) != 0) return; // emulator belum menerima XA 8-bit
+
+            bool stereo = (coding & 3) != 0;
+            int channels = stereo ? 2 : 1;
+            int sampleRate = (coding & 4) != 0 ? 18900 : 37800;
+            int framesPerGroup = stereo ? 112 : 224;
+            short[] pcm = new short[18 * framesPerGroup * channels];
+            int outputFrame = 0;
+
+            for (int group = 0; group < 18; group++)
+            {
+                int groupOffset = 24 + group * 128;
+                int[][] decoded = new int[channels][];
+                for (int channel = 0; channel < channels; channel++)
+                {
+                    decoded[channel] = new int[framesPerGroup];
+                    int subframes = stereo ? 4 : 8;
+                    for (int subframe = 0; subframe < subframes; subframe++)
+                    {
+                        int unit = stereo ? subframe * 2 + channel : subframe;
+                        byte header = _sector[groupOffset + 4 + unit];
+                        int range = header & 0x0F;
+                        int filter = (header >> 4) & 3;
+                        if (range > 12) range = 12;
+                        int f1 = XaFilter1[filter];
+                        int f2 = XaFilter2[filter];
+                        for (int sample = 0; sample < 28; sample++)
+                        {
+                            int dataOffset = groupOffset + 0x10 + sample * 4;
+                            int byteIndex = stereo ? subframe * 2 + channel : subframe / 2;
+                            int packed = _sector[dataOffset + byteIndex];
+                            int nibble = stereo
+                                ? (channel == 0 ? packed & 0x0F : packed >> 4)
+                                : ((subframe & 1) == 0 ? packed & 0x0F : packed >> 4);
+                            if ((nibble & 8) != 0) nibble -= 16;
+                            int value = (nibble << 12) >> range;
+                            int previous1 = channel == 0 ? _xaLeft1 : _xaRight1;
+                            int previous2 = channel == 0 ? _xaLeft2 : _xaRight2;
+                            value += (previous1 * f1 + previous2 * f2 + 32) >> 6;
+                            if (channel == 0)
+                            {
+                                _xaLeft2 = _xaLeft1;
+                                _xaLeft1 = value;
+                            }
+                            else
+                            {
+                                _xaRight2 = _xaRight1;
+                                _xaRight1 = value;
+                            }
+                            decoded[channel][subframe * 28 + sample] = Clamp16(value);
+                        }
+                    }
+                }
+
+                for (int sample = 0; sample < framesPerGroup; sample++)
+                {
+                    pcm[outputFrame++] = (short)decoded[0][sample];
+                    if (stereo) pcm[outputFrame++] = (short)decoded[1][sample];
+                }
+            }
+
+            _spu.QueueXaPcm(pcm, sampleRate, stereo);
+        }
+
+        private static int Clamp16(int value)
+        {
+            if (value > short.MaxValue) return short.MaxValue;
+            if (value < short.MinValue) return short.MinValue;
+            return value;
+        }
+
+        private static readonly int[] XaFilter1 = { 0, 60, 115, 98 };
+        private static readonly int[] XaFilter2 = { 0, 0, -52, -55 };
     }
 }
