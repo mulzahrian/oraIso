@@ -71,6 +71,11 @@
   </ItemGroup>
   <ItemGroup>
     <None Include="App.config" />
+    <None Include="Emulation\bios\ps2\SCPH-39001_BIOS_V7_USA_160.BIN" />
+    <None Include="Emulation\bios\psx\SCPH1001.BIN" />
+    <None Include="Emulation\bios\psx\scph5500.bin" />
+    <None Include="Emulation\bios\psx\scph5501.bin" />
+    <None Include="Emulation\bios\psx\scph5502.bin" />
   </ItemGroup>
   <ItemGroup>
     <Content Include="img\oraISO.png">
@@ -80,8 +85,6 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
   </ItemGroup>
-  <ItemGroup>
-    <Folder Include="Emulation\bios\psx\" />
-  </ItemGroup>
+  <ItemGroup />
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
 </Project>

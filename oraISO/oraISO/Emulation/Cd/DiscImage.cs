@@ -17,13 +17,14 @@ namespace oraISO.Emulation.Cd
         private readonly long _baseOffset;
         private readonly int _sourceSectorSize;
         private readonly int _userOffset;
+        private readonly string _temporaryPath;
 
         public string Path { get; private set; }
         public int SectorCount { get; private set; }
         public bool IsRaw { get { return _raw; } }
 
         private DiscImage(string path, FileStream stream, bool raw, long baseOffset,
-            int sourceSectorSize, int userOffset, int sectorCount)
+            int sourceSectorSize, int userOffset, int sectorCount, string temporaryPath = null)
         {
             Path = path;
             _stream = stream;
@@ -32,18 +33,174 @@ namespace oraISO.Emulation.Cd
             _sourceSectorSize = sourceSectorSize;
             _userOffset = userOffset;
             SectorCount = sectorCount;
+            _temporaryPath = temporaryPath;
         }
 
         public static DiscImage Open(string path)
         {
-            if (string.Equals(System.IO.Path.GetExtension(path), ".cue", StringComparison.OrdinalIgnoreCase))
+            string extension = System.IO.Path.GetExtension(path);
+            if (string.Equals(extension, ".cue", StringComparison.OrdinalIgnoreCase))
                 return OpenCue(path);
+            if (string.Equals(extension, ".ecm", StringComparison.OrdinalIgnoreCase))
+                return OpenEcm(path);
+            if (string.Equals(extension, ".ccd", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(extension, ".sub", StringComparison.OrdinalIgnoreCase))
+                return OpenCloneCdSidecar(path);
 
             var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
             bool raw = LooksRaw(fs);
             int sectorSize = raw ? 2352 : 2048;
             int count = (int)(fs.Length / sectorSize);
-            return new DiscImage(path, fs, raw, 0, sectorSize, 24, count);
+            int userOffset = raw ? RawUserOffset(fs) : 24;
+            return new DiscImage(path, fs, raw, 0, sectorSize, userOffset, count);
+        }
+
+        private static DiscImage OpenCloneCdSidecar(string sidecarPath)
+        {
+            string imagePath = System.IO.Path.ChangeExtension(sidecarPath, ".img");
+            if (!File.Exists(imagePath))
+                throw new FileNotFoundException("File pasangan CloneCD (.img) tidak ditemukan.", imagePath);
+            return Open(imagePath);
+        }
+
+        private static DiscImage OpenEcm(string ecmPath)
+        {
+            string tempPath = System.IO.Path.Combine(
+                System.IO.Path.GetTempPath(), "oraISO-" + Guid.NewGuid().ToString("N") + ".bin");
+            try
+            {
+                using (var input = new FileStream(ecmPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                using (var output = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read))
+                {
+                    DecodeEcm(input, output);
+                }
+
+                var fs = new FileStream(tempPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                bool raw = LooksRaw(fs);
+                int sectorSize = raw ? 2352 : (fs.Length % 2336 == 0 ? 2336 : 2048);
+                int count = (int)(fs.Length / sectorSize);
+                int userOffset = raw ? RawUserOffset(fs) : 24;
+                return new DiscImage(ecmPath, fs, raw, 0, sectorSize, userOffset, count, tempPath);
+            }
+            catch
+            {
+                TryDelete(tempPath);
+                throw;
+            }
+        }
+
+        private static void DecodeEcm(Stream input, Stream output)
+        {
+            byte[] magic = new byte[4];
+            ReadFully(input, magic, 0, magic.Length);
+            if (magic[0] != (byte)'E' || magic[1] != (byte)'C' ||
+                magic[2] != (byte)'M' || magic[3] != 0)
+                throw new InvalidDataException("File ECM tidak memiliki header ECM yang valid.");
+
+            long outputBytes = 0;
+            int sectorIndex = 0;
+            while (true)
+            {
+                int first = input.ReadByte();
+                if (first < 0) throw new InvalidDataException("ECM terpotong sebelum record selesai.");
+                int type = first & 3;
+                uint encodedCount = (uint)((first >> 2) & 0x1F);
+                int shift = 5;
+                int current = first;
+                while ((current & 0x80) != 0)
+                {
+                    current = input.ReadByte();
+                    if (current < 0) throw new InvalidDataException("Panjang record ECM tidak lengkap.");
+                    encodedCount |= (uint)(current & 0x7F) << shift;
+                    shift += 7;
+                    if (shift > 35) throw new InvalidDataException("Panjang record ECM tidak valid.");
+                }
+
+                if (type == 0 && encodedCount == 0xFFFFFFFFu)
+                {
+                    byte[] checksum = new byte[4];
+                    ReadFully(input, checksum, 0, checksum.Length);
+                    break;
+                }
+
+                ulong count = (ulong)encodedCount + 1;
+                if (count > 0x80000000UL)
+                    throw new InvalidDataException("Record ECM terlalu besar.");
+
+                if (type == 0)
+                {
+                    CopyBytes(input, output, count, ref outputBytes);
+                    if (outputBytes % 2352 == 0) sectorIndex = (int)(outputBytes / 2352);
+                    continue;
+                }
+
+                if (type < 1 || type > 3)
+                    throw new InvalidDataException("Tipe record ECM tidak didukung: " + type);
+
+                for (ulong i = 0; i < count; i++)
+                {
+                    byte[] sector = new byte[2352];
+                    Array.Clear(sector, 0, sector.Length);
+                    for (int j = 1; j <= 10; j++) sector[j] = 0xFF;
+                    int lba = sectorIndex;
+                    sector[12] = ToBcd((lba + 150) / 75 / 60);
+                    sector[13] = ToBcd((lba + 150) / 75 % 60);
+                    sector[14] = ToBcd((lba + 150) % 75);
+
+                    if (type == 1)
+                    {
+                        sector[15] = 1;
+                        ReadFully(input, sector, 12, 3);
+                        ReadFully(input, sector, 16, 2048);
+                    }
+                    else if (type == 2)
+                    {
+                        sector[15] = 2;
+                        ReadFully(input, sector, 20, 0x804);
+                        sector[16] = sector[20];
+                        sector[17] = sector[21];
+                        sector[18] = sector[22];
+                        sector[19] = sector[23];
+                    }
+                    else
+                    {
+                        sector[15] = 2;
+                        ReadFully(input, sector, 20, 0x918);
+                        sector[16] = sector[20];
+                        sector[17] = sector[21];
+                        sector[18] = sector[22];
+                        sector[19] = sector[23];
+                    }
+
+                    // ECM type 2/3 stores the 2336-byte Mode 2 body. A
+                    // standard raw ECM image usually has its 16-byte sector
+                    // header in a preceding type-0 record.
+                    if (type == 1)
+                    {
+                        output.Write(sector, 0, sector.Length);
+                        outputBytes += sector.Length;
+                    }
+                    else
+                    {
+                        output.Write(sector, 16, 2336);
+                        outputBytes += 2336;
+                    }
+                    sectorIndex++;
+                }
+            }
+        }
+
+        private static void CopyBytes(Stream input, Stream output, ulong count, ref long outputBytes)
+        {
+            byte[] buffer = new byte[64 * 1024];
+            while (count > 0)
+            {
+                int wanted = (int)Math.Min((ulong)buffer.Length, count);
+                ReadFully(input, buffer, 0, wanted);
+                output.Write(buffer, 0, wanted);
+                count -= (ulong)wanted;
+                outputBytes += wanted;
+            }
         }
 
         private sealed class CueTrack
@@ -173,6 +330,26 @@ namespace oraISO.Emulation.Cd
             return true;
         }
 
+        private static int RawUserOffset(FileStream stream)
+        {
+            long old = stream.Position;
+            stream.Position = 15;
+            int mode = stream.ReadByte();
+            stream.Position = old;
+            return mode == 1 ? 16 : 24;
+        }
+
+        private static void ReadFully(Stream stream, byte[] buf, int offset, int count)
+        {
+            int total = 0;
+            while (total < count)
+            {
+                int r = stream.Read(buf, offset + total, count - total);
+                if (r <= 0) throw new InvalidDataException("Image disc terpotong.");
+                total += r;
+            }
+        }
+
         /// <summary>Baca sektor sebagai buffer raw 2352 byte.</summary>
         public bool ReadRaw(int lba, byte[] buf)
         {
@@ -186,6 +363,24 @@ namespace oraISO.Emulation.Cd
             {
                 _stream.Position = _baseOffset + (long)lba * _sourceSectorSize;
                 ReadFully(buf, 0, 2352);
+                return true;
+            }
+
+            if (_sourceSectorSize == 2336)
+            {
+                // ECM images may contain Mode 2 bodies without the 16-byte
+                // sync/header. Recreate that small prefix for the CD-ROM.
+                Array.Clear(buf, 0, 2352);
+                buf[0] = 0x00;
+                for (int i = 1; i <= 10; i++) buf[i] = 0xFF;
+                buf[11] = 0x00;
+                int mode2Abs = lba + 150;
+                buf[12] = ToBcd(mode2Abs / 75 / 60);
+                buf[13] = ToBcd(mode2Abs / 75 % 60);
+                buf[14] = ToBcd(mode2Abs % 75);
+                buf[15] = 0x02;
+                _stream.Position = _baseOffset + (long)lba * _sourceSectorSize;
+                ReadFully(buf, 16, 2336);
                 return true;
             }
 
@@ -241,6 +436,16 @@ namespace oraISO.Emulation.Cd
         public void Dispose()
         {
             _stream.Dispose();
+            if (!string.IsNullOrEmpty(_temporaryPath)) TryDelete(_temporaryPath);
+        }
+
+        private static void TryDelete(string path)
+        {
+            try
+            {
+                if (File.Exists(path)) File.Delete(path);
+            }
+            catch { }
         }
     }
 }

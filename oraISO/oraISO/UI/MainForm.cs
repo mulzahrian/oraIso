@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Windows.Forms;
 using oraISO.Emulation;
@@ -80,7 +81,7 @@ namespace oraISO.UI
             };
             _lblStatus.Spring = true;
             _lblStatus.TextAlign = ContentAlignment.MiddleLeft;
-            _lblStatus.Text = "Pilih BIOS dan ISO lewat menu File, lalu Emulasi > Mulai (F5).";
+            _lblStatus.Text = "Game akan dicari otomatis di Emulation\\bios\\psx, lalu tekan Emulasi > Mulai (F5).";
             _lblStatus.ForeColor = UiText;
             _lblStatus.BackColor = UiSurface;
             _lblFps.ForeColor = UiPurple;
@@ -109,7 +110,6 @@ namespace oraISO.UI
             };
 
             var file = new ToolStripMenuItem("&File");
-            file.DropDownItems.Add("Pilih &BIOS...", null, (s, e) => ChooseBios());
             file.DropDownItems.Add("Buka &ISO...", null, (s, e) => ChooseIso());
             file.DropDownItems.Add(new ToolStripSeparator());
             file.DropDownItems.Add("&Keluar", null, (s, e) => Close());
@@ -338,27 +338,12 @@ namespace oraISO.UI
 
         // ------------------------------------------------------------ file dialogs
 
-        private void ChooseBios()
-        {
-            using (var dlg = new OpenFileDialog())
-            {
-                dlg.Title = "Pilih file BIOS PS1 (mis. SCPH1001.bin)";
-                dlg.Filter = "BIOS (*.bin)|*.bin|Semua file (*.*)|*.*";
-                if (dlg.ShowDialog(this) == DialogResult.OK)
-                {
-                    AppSettings.BiosPath = dlg.FileName;
-                    AppSettings.Save();
-                    _lblStatus.Text = "BIOS: " + dlg.FileName;
-                }
-            }
-        }
-
         private void ChooseIso()
         {
             using (var dlg = new OpenFileDialog())
             {
                 dlg.Title = "Pilih image game PS1";
-                dlg.Filter = "Image disc (*.iso;*.bin;*.img;*.cue)|*.iso;*.bin;*.img;*.cue|Semua file (*.*)|*.*";
+                dlg.Filter = "Image disc (*.iso;*.bin;*.img;*.cue;*.ccd;*.sub;*.ecm)|*.iso;*.bin;*.img;*.cue;*.ccd;*.sub;*.ecm|Semua file (*.*)|*.*";
                 if (dlg.ShowDialog(this) == DialogResult.OK)
                 {
                     AppSettings.LastIso = dlg.FileName;
@@ -416,14 +401,27 @@ namespace oraISO.UI
 
         private void StartEmulation()
         {
+            string autoBios = FindAutoBios();
+            if (!string.IsNullOrEmpty(autoBios))
+            {
+                AppSettings.BiosPath = autoBios;
+                AppSettings.Save();
+            }
             if (string.IsNullOrEmpty(AppSettings.BiosPath) || !System.IO.File.Exists(AppSettings.BiosPath))
             {
-                MessageBox.Show(this, "Pilih file BIOS dulu (File > Pilih BIOS).", "oraISO");
+                MessageBox.Show(this, "BIOS otomatis tidak ditemukan. Letakkan BIOS PS1 512 KB di folder Emulation\\bios\\psx.", "oraISO");
                 return;
+            }
+
+            string autoDisc = FindAutoDisc();
+            if (!string.IsNullOrEmpty(autoDisc))
+            {
+                AppSettings.LastIso = autoDisc;
+                AppSettings.Save();
             }
             if (string.IsNullOrEmpty(AppSettings.LastIso) || !System.IO.File.Exists(AppSettings.LastIso))
             {
-                MessageBox.Show(this, "Pilih file ISO dulu (File > Buka ISO).", "oraISO");
+                MessageBox.Show(this, "Tidak ada image game di folder Emulation\\bios\\psx.", "oraISO");
                 return;
             }
 
@@ -450,6 +448,70 @@ namespace oraISO.UI
             _miPause.Checked = false;
             _thread = new Thread(EmulationLoop) { IsBackground = true, Name = "oraISO-emu" };
             _thread.Start();
+        }
+
+        private static string FindAutoBios()
+        {
+            foreach (string directory in GetAutoDiscDirectories())
+            {
+                if (!Directory.Exists(directory)) continue;
+                string[] files = Directory.GetFiles(directory, "*.bin");
+                Array.Sort(files, StringComparer.OrdinalIgnoreCase);
+                foreach (string file in files)
+                {
+                    try
+                    {
+                        if (new FileInfo(file).Length == 0x80000) return file;
+                    }
+                    catch { }
+                }
+            }
+            return null;
+        }
+
+        private static string FindAutoDisc()
+        {
+            string biosPath = AppSettings.BiosPath;
+            string[] extensions = { ".cue", ".ccd", ".ecm", ".iso", ".img", ".sub", ".bin" };
+            foreach (string directory in GetAutoDiscDirectories())
+            {
+                if (!Directory.Exists(directory)) continue;
+                foreach (string extension in extensions)
+                {
+                    string[] files = Directory.GetFiles(directory, "*" + extension);
+                    Array.Sort(files, StringComparer.OrdinalIgnoreCase);
+                    foreach (string file in files)
+                    {
+                        if (string.Equals(file, biosPath, StringComparison.OrdinalIgnoreCase)) continue;
+                        if (extension == ".ccd" || extension == ".sub")
+                        {
+                            string image = Path.ChangeExtension(file, ".img");
+                            if (!File.Exists(image)) continue;
+                            if (extension == ".sub" && File.Exists(Path.ChangeExtension(file, ".ccd"))) continue;
+                        }
+                        if (extension == ".bin")
+                        {
+                            try
+                            {
+                                if (new FileInfo(file).Length <= 0x100000) continue;
+                            }
+                            catch { continue; }
+                        }
+                        return file;
+                    }
+                }
+            }
+            return null;
+        }
+
+        private static IEnumerable<string> GetAutoDiscDirectories()
+        {
+            var directories = new List<string>();
+            string outputDirectory = Path.Combine(Application.StartupPath, "Emulation", "bios", "psx");
+            string projectDirectory = Path.GetFullPath(Path.Combine(Application.StartupPath, "..", "..", "Emulation", "bios", "psx"));
+            if (!directories.Contains(outputDirectory, StringComparer.OrdinalIgnoreCase)) directories.Add(outputDirectory);
+            if (!directories.Contains(projectDirectory, StringComparer.OrdinalIgnoreCase)) directories.Add(projectDirectory);
+            return directories;
         }
 
         private void StopThread()

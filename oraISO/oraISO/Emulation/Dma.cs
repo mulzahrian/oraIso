@@ -165,8 +165,22 @@
                     }
                     break;
 
-                case 1: // MDEC out / PIO belum diimplementasi: langsung selesai
-                case 0:
+                case 0: // MDEC input: RAM -> MDEC
+                    for (int i = 0; i < words; i++)
+                    {
+                        _bus.Mdec.WriteDmaWord(ReadRam(addr));
+                        addr = (addr + step) & 0x1FFFFC;
+                    }
+                    break;
+
+                case 1: // MDEC output: MDEC -> RAM
+                    for (int i = 0; i < words; i++)
+                    {
+                        WriteRam(addr, _bus.Mdec.ReadData());
+                        addr = (addr + step) & 0x1FFFFC;
+                    }
+                    break;
+
                 case 5:
                 default:
                     break;
