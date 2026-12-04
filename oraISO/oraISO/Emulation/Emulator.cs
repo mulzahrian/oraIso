@@ -14,13 +14,16 @@ namespace oraISO.Emulation
     /// Menyatukan semua komponen: CPU, bus, GPU, DMA, CD-ROM, timer, pad.
     /// RunFrame() menjalankan emulasi sekitar satu frame video (263 scanline).
     /// </summary>
-    public sealed class Emulator : IDisposable
+    public sealed class Emulator : IConsoleCore
     {
         private const int CyclesPerInstruction = 2;
         private const int BatchInstructions = 64;
         private const int CyclesPerLine = 2148;
         private const int LinesPerFrame = 263;
         private const int VBlankLine = 240;
+        private const int CyclesPerLinePal = 2157;
+        private const int LinesPerFramePal = 314;
+        private const int VBlankLinePal = 288;
         private const uint ShellEntry = 0x80030000;
 
         public readonly Bus Bus = new Bus();
@@ -39,6 +42,7 @@ namespace oraISO.Emulation
 
         public void Dispose()
         {
+            Pad.Card.Flush();
             Bus.Spu.Dispose();
             if (_disc != null) _disc.Dispose();
             _disc = null;
@@ -50,10 +54,11 @@ namespace oraISO.Emulation
             Bus.Irq = irq;
             Bus.Gpu = Gpu = new Gpu(irq);
             Bus.Dma = new Dma(Bus);
-            Bus.Spu = new Spu();
+            Bus.Spu = new Spu(irq);
             Bus.CdRom = new CdRom(irq, Bus.Spu);
             Bus.Timers = new Timers(irq);
             Bus.Pad = Pad = new Pad(irq);
+            Pad.Card.Attach(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "memcard1.mcr"));
             Bus.Mdec = new Mdec();
             Cpu = new R3000(Bus, new Gte());
             BootStatus = "Belum mulai";
@@ -70,17 +75,44 @@ namespace oraISO.Emulation
         public void InsertDisc(string path)
         {
             _disc = DiscImage.Open(path);
-            string region = "SCEA";
-            try
+            // Region yang dilaporkan GetID mengikuti BIOS, bukan disc, supaya disc dari region mana pun
+            // lolos pemeriksaan lisensi BIOS (disc PAL/JP di BIOS NA tidak lagi berhenti di layar lisensi).
+            string region = Bus.BiosRegion;
+            if (region == null)
             {
-                string boot = FindBootFile(_disc);
-                if (boot != null) region = RegionFromBootName(boot);
-            }
-            catch (Exception ex)
-            {
-                Log.Write("Gagal deteksi region: " + ex.Message);
+                region = "SCEA";
+                try
+                {
+                    string boot = FindBootFile(_disc);
+                    if (boot != null) region = RegionFromBootName(boot);
+                }
+                catch (Exception ex)
+                {
+                    Log.Write("Gagal deteksi region: " + ex.Message);
+                }
             }
             Bus.CdRom.Insert(_disc, region);
+        }
+
+        /// <summary>Frame rate target video saat ini (PAL 50 Hz, NTSC 59.94 Hz).</summary>
+        public double FrameRate
+        {
+            get { return Gpu.IsPal ? 50.0 : 59.94; }
+        }
+
+        public uint ProgramCounter
+        {
+            get { return Cpu.Pc; }
+        }
+
+        public void CopyFrame(int[] pixels, out int width, out int height)
+        {
+            Gpu.CopyFrame(pixels, out width, out height);
+        }
+
+        public void SetButton(int bit, bool down)
+        {
+            Pad.SetButton(bit, down);
         }
 
         public void Reset()
@@ -113,21 +145,67 @@ namespace oraISO.Emulation
                 frameDone = AdvanceTime(BatchInstructions * CyclesPerInstruction);
             }
             FrameCount++;
+            if (FrameCount % 300 == 0) Pad.Card.Flush();
+            if (FrameCount % DiagnosticInterval == 0 && _diagLines < DiagnosticMaxLines) WriteDiagnostic();
+        }
+
+        // ------------------------------------------------------------ diagnostik
+
+        private const int DiagnosticInterval = 120;     // ~2 detik
+        private const int DiagnosticMaxLines = 150;     // ~5 menit pertama
+        private int _diagLines;
+
+        /// <summary>Tulis ringkasan aktivitas hardware ke oraISO.log untuk membantu mencari penyebab layar hitam / macet.</summary>
+        private void WriteDiagnostic()
+        {
+            _diagLines++;
+            var d = Bus.Dma;
+            string dma = "";
+            for (int ch = 0; ch < 7; ch++)
+                if (d.StatRuns[ch] > 0) dma += " ch" + ch + "=" + d.StatRuns[ch] + "x/" + d.StatWords[ch] + "w";
+            var g = Gpu;
+            var m = Bus.Mdec;
+            var c = Bus.CdRom;
+            Log.Write("[diag] f=" + FrameCount + " pc=" + Cpu.Pc.ToString("X8") + " sr=" + Cpu.Sr.ToString("X8") +
+                      " istat=" + Bus.Irq.Stat.ToString("X3") + " imask=" + Bus.Irq.Mask.ToString("X3"));
+            Log.Write("[diag]   gpu: poly=" + g.StatPoly + " rect=" + g.StatRect + " line=" + g.StatLine + " fill=" + g.StatFill +
+                      " copy=" + g.StatCopy + " upload=" + g.StatUpload + " " + g.DescribeState());
+            Log.Write("[diag]   dma:" + (dma.Length == 0 ? " (tidak ada)" : dma) + " " + d.DescribeState());
+            Log.Write("[diag]   mdec: cmd=" + m.StatDecodeCommands + " in=" + m.StatInWords + " mb=" + m.StatMacroblocks +
+                      " out=" + m.StatOutWords + " emptyReads=" + m.StatEmptyReads + " " + m.DescribeState());
+            Log.Write("[diag]   cd: cmds=" + c.StatCommands + " int1=" + c.StatInt1 + " bfrd=" + c.StatBfrd +
+                      " xa=" + c.StatXaSectors + " xaFiltered=" + c.StatXaFiltered + " " + c.DescribeState());
+            g.ResetStats();
+            m.ResetStats();
+            d.ResetStats();
+            c.ResetStats();
+            Log.Flush();
         }
 
         private bool AdvanceTime(int cycles)
         {
             bool frameDone = false;
+            bool vblankStart = false;
             int hblanks = 0;
 
+            // video mode PAL (GP1 08h bit 3): 314 baris @ 50 Hz, NTSC: 263 baris @ 59.94 Hz
+            bool pal = Gpu.IsPal;
+            int cyclesPerLine = pal ? CyclesPerLinePal : CyclesPerLine;
+            int linesPerFrame = pal ? LinesPerFramePal : LinesPerFrame;
+            int vblankLine = pal ? VBlankLinePal : VBlankLine;
+
             _lineAccum += cycles;
-            while (_lineAccum >= CyclesPerLine)
+            while (_lineAccum >= cyclesPerLine)
             {
-                _lineAccum -= CyclesPerLine;
+                _lineAccum -= cyclesPerLine;
                 hblanks++;
                 _line++;
-                if (_line == VBlankLine) Bus.Irq.Raise(InterruptController.VBlank);
-                if (_line >= LinesPerFrame)
+                if (_line == vblankLine)
+                {
+                    vblankStart = true;
+                    Bus.Irq.Raise(InterruptController.VBlank);
+                }
+                if (_line >= linesPerFrame)
                 {
                     _line = 0;
                     Gpu.EndFrame();
@@ -136,7 +214,8 @@ namespace oraISO.Emulation
                 Gpu.SetScanline(_line);
             }
 
-            Bus.Timers.Tick(cycles, hblanks, Gpu.DotDivider);
+            Bus.Timers.Tick(cycles, hblanks, Gpu.DotDivider, vblankStart, _line >= vblankLine);
+            Bus.Dma.Tick(cycles);
             Bus.CdRom.Tick(cycles);
             Bus.Spu.Tick(cycles);
             Pad.Tick(cycles);

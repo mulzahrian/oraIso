@@ -10,8 +10,14 @@ namespace oraISO.Infrastructure
     {
         public static string BiosPath = "";
         public static string LastIso = "";
-        public static bool FastBoot = true;
+        public static bool FastBoot = false;
         public static bool LimitFps = true;
+        public static int CdSpeed = 4;      // pengali kecepatan baca CD (1 = asli); tidak berlaku saat XA audio
+        public static string Console = "PS1";   // konsol yang dijalankan: "PS1" atau "PS2"
+        public static string Ps2BiosPath = "";
+        public static string Ps2Iso = "";
+        public static string Pcsx2Path = "";    // lokasi pcsx2-qt.exe / pcsx2.exe untuk menjalankan game PS2
+        public static string ChosenIso = "";    // ISO terakhir yang dipilih lewat File > Buka ISO (dipakai oleh PCSX2)
         public static Dictionary<string, Keys> KeyboardBindings = CreateDefaultKeyboardBindings();
 
         public static Dictionary<string, Keys> CreateDefaultKeyboardBindings()
@@ -47,6 +53,15 @@ namespace oraISO.Infrastructure
                         case "LastIso": LastIso = val; break;
                         case "FastBoot": FastBoot = val != "0"; break;
                         case "LimitFps": LimitFps = val != "0"; break;
+                        case "Console": Console = val == "PS2" ? "PS2" : "PS1"; break;
+                        case "Ps2BiosPath": Ps2BiosPath = val; break;
+                        case "Ps2Iso": Ps2Iso = val; break;
+                        case "Pcsx2Path": Pcsx2Path = val; break;
+                        case "ChosenIso": ChosenIso = val; break;
+                        case "CdSpeed":
+                            int speed;
+                            if (int.TryParse(val, out speed)) CdSpeed = Math.Max(1, Math.Min(speed, 16));
+                            break;
                     }
                     if (key.StartsWith("Keyboard_", StringComparison.OrdinalIgnoreCase))
                     {
@@ -69,7 +84,13 @@ namespace oraISO.Infrastructure
                     "BiosPath=" + BiosPath,
                     "LastIso=" + LastIso,
                     "FastBoot=" + (FastBoot ? "1" : "0"),
-                    "LimitFps=" + (LimitFps ? "1" : "0")
+                    "LimitFps=" + (LimitFps ? "1" : "0"),
+                    "CdSpeed=" + CdSpeed,
+                    "Console=" + Console,
+                    "Ps2BiosPath=" + Ps2BiosPath,
+                    "Ps2Iso=" + Ps2Iso,
+                    "Pcsx2Path=" + Pcsx2Path,
+                    "ChosenIso=" + ChosenIso
                 };
                 foreach (var binding in KeyboardBindings)
                     lines.Add("Keyboard_" + binding.Key + "=" + binding.Value);

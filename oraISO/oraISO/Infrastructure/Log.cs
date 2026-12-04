@@ -1,4 +1,4 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using System.Windows.Forms;
@@ -13,6 +13,9 @@ namespace oraISO.Infrastructure
         private static readonly StringBuilder Text = new StringBuilder();
         private static readonly HashSet<string> Seen = new HashSet<string>();
         private static int _lines;
+
+        /// <summary>Aktifkan log rinci (untuk debugging); default mati.</summary>
+        public static bool Verbose = false;
 
         public static string FilePath
         {

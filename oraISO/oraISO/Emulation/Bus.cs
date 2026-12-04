@@ -11,7 +11,7 @@ namespace oraISO.Emulation
     /// 0x00000000 RAM 2MB (mirror), 0x1F800000 scratchpad, 0x1F801000 I/O, 0x1FC00000 BIOS.
     /// KUSEG/KSEG0/KSEG1 cukup di-mask dengan 0x1FFFFFFF.
     /// </summary>
-    public sealed class Bus
+    public sealed class Bus : ICpuBus
     {
         public readonly uint[] Ram = new uint[0x80000];       // 2 MB
         private readonly uint[] _bios = new uint[0x20000];    // 512 KB
@@ -31,11 +31,46 @@ namespace oraISO.Emulation
 
         public bool BiosLoaded { get; private set; }
 
+        public bool IrqPending { get { return Irq.Pending; } }
+
+        /// <summary>Region BIOS ("SCEA", "SCEE", "SCEI") dari string versi ROM, atau null jika tidak terbaca.</summary>
+        public string BiosRegion { get; private set; }
+
         public void LoadBios(byte[] data)
         {
             Array.Clear(_bios, 0, _bios.Length);
             Buffer.BlockCopy(data, 0, _bios, 0, Math.Min(data.Length, 0x80000));
             BiosLoaded = true;
+            BiosRegion = DetectBiosRegion(data);
+        }
+
+        // String versi di ROM berbentuk "System ROM Version 2.2 12/04/95 A" (A = NA, E = EU, J = JP).
+        private static string DetectBiosRegion(byte[] data)
+        {
+            const string marker = "System ROM Version";
+            int found = -1;
+            for (int i = 0; i + marker.Length < data.Length; i++)
+            {
+                int k = 0;
+                while (k < marker.Length && data[i + k] == (byte)marker[k]) k++;
+                if (k == marker.Length) found = i;
+            }
+            if (found < 0) return null;
+
+            for (int i = found + marker.Length; i < data.Length && i < found + 48; i++)
+            {
+                if (data[i] == 0) break;
+                char c = (char)data[i];
+                bool lastOfString = i + 1 >= data.Length || data[i + 1] == 0 || data[i + 1] == 0x0A;
+                if (lastOfString || data[i + 1] < 0x20)
+                {
+                    if (c == 'A') return "SCEA";
+                    if (c == 'E') return "SCEE";
+                    if (c == 'J') return "SCEI";
+                    break;
+                }
+            }
+            return null;
         }
 
         // ------------------------------------------------------------ READ

@@ -18,10 +18,33 @@ namespace oraISO.Emulation.Cd
         private readonly int _sourceSectorSize;
         private readonly int _userOffset;
         private readonly string _temporaryPath;
+        private readonly List<DiscTrack> _tracks = new List<DiscTrack>();
+        private readonly List<AudioSource> _audioSources = new List<AudioSource>();
 
         public string Path { get; private set; }
         public int SectorCount { get; private set; }
         public bool IsRaw { get { return _raw; } }
+
+        /// <summary>Total sektor seluruh disc (data + audio), LBA 0 = awal track data.</summary>
+        public int TotalSectors { get; private set; }
+        public IList<DiscTrack> Tracks { get { return _tracks; } }
+
+        public sealed class DiscTrack
+        {
+            public int Number;
+            public bool IsAudio;
+            public int StartLba;     // INDEX 01
+            public int RegionStart;  // awal area track (termasuk pregap INDEX 00)
+            public int EndLba;       // eksklusif
+            public AudioSource Source;
+        }
+
+        public sealed class AudioSource
+        {
+            public FileStream Stream;
+            public int StartLba;     // LBA disc dari sektor pertama file
+            public int Sectors;
+        }
 
         private DiscImage(string path, FileStream stream, bool raw, long baseOffset,
             int sourceSectorSize, int userOffset, int sectorCount, string temporaryPath = null)
@@ -33,8 +56,45 @@ namespace oraISO.Emulation.Cd
             _sourceSectorSize = sourceSectorSize;
             _userOffset = userOffset;
             SectorCount = sectorCount;
+            TotalSectors = sectorCount;
             _temporaryPath = temporaryPath;
+            _tracks.Add(new DiscTrack { Number = 1, IsAudio = false, StartLba = 0, RegionStart = 0, EndLba = sectorCount });
         }
+
+        /// <summary>Baca sektor audio raw 2352 byte dari track audio (CD-DA). False jika bukan area audio.</summary>
+        public bool ReadAudio(int lba, byte[] buf)
+        {
+            for (int i = 0; i < _tracks.Count; i++)
+            {
+                DiscTrack t = _tracks[i];
+                if (!t.IsAudio || t.Source == null || lba < t.RegionStart || lba >= t.EndLba) continue;
+                long pos = (long)(lba - t.Source.StartLba) * 2352;
+                if (pos < 0 || pos + 2352 > t.Source.Stream.Length) break;
+                t.Source.Stream.Position = pos;
+                int total = 0;
+                while (total < 2352)
+                {
+                    int r = t.Source.Stream.Read(buf, total, 2352 - total);
+                    if (r <= 0) break;
+                    total += r;
+                }
+                return total == 2352;
+            }
+            Array.Clear(buf, 0, 2352);
+            return false;
+        }
+
+        /// <summary>Track yang memuat LBA (untuk GetlocP / auto pause), atau null.</summary>
+        public DiscTrack TrackAt(int lba)
+        {
+            DiscTrack found = null;
+            for (int i = 0; i < _tracks.Count; i++)
+            {
+                if (lba >= _tracks[i].RegionStart && lba < _tracks[i].EndLba) { found = _tracks[i]; break; }
+            }
+            return found;
+        }
+
 
         public static DiscImage Open(string path)
         {
@@ -207,6 +267,7 @@ namespace oraISO.Emulation.Cd
         {
             public string FileName;
             public string Mode;
+            public int Index00 = -1;
             public int Index01;
         }
 
@@ -245,9 +306,13 @@ namespace oraISO.Emulation.Cd
                     continue;
                 }
 
-                Match index = Regex.Match(line, @"^INDEX\s+01\s+(?<time>\d+:\d+:\d+)", RegexOptions.IgnoreCase);
+                Match index = Regex.Match(line, @"^INDEX\s+(?<n>\d+)\s+(?<time>\d+:\d+:\d+)", RegexOptions.IgnoreCase);
                 if (index.Success && currentTrack != null)
-                    currentTrack.Index01 = ParseMsf(index.Groups["time"].Value);
+                {
+                    int indexNumber = int.Parse(index.Groups["n"].Value);
+                    if (indexNumber == 1) currentTrack.Index01 = ParseMsf(index.Groups["time"].Value);
+                    else if (indexNumber == 0) currentTrack.Index00 = ParseMsf(index.Groups["time"].Value);
+                }
             }
 
             CueTrack selected = null;
@@ -290,7 +355,83 @@ namespace oraISO.Emulation.Cd
             }
 
             int sectorCount = (int)Math.Min((long)int.MaxValue, endSector);
-            return new DiscImage(cuePath, fs, raw, baseOffset, sourceSectorSize, userOffset, sectorCount);
+            var disc = new DiscImage(cuePath, fs, raw, baseOffset, sourceSectorSize, userOffset, sectorCount);
+            try
+            {
+                disc.BuildCueTracks(tracks, selected, cueDirectory, binPath, fs);
+            }
+            catch (Exception)
+            {
+                // track audio opsional: kegagalan di sini tidak boleh menggagalkan boot data
+            }
+            return disc;
+        }
+
+        /// <summary>Hitung peta track disc (data + audio) dari cue sheet, termasuk BIN terpisah per track.</summary>
+        private void BuildCueTracks(List<CueTrack> cue, CueTrack dataTrack, string cueDirectory, string dataBinPath, FileStream dataStream)
+        {
+            var fileStart = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var fileStreams = new Dictionary<string, FileStream>(StringComparer.OrdinalIgnoreCase);
+            var fileSources = new Dictionary<string, AudioSource>(StringComparer.OrdinalIgnoreCase);
+            long cumulative = 0;
+
+            for (int i = 0; i < cue.Count; i++)
+            {
+                CueTrack t = cue[i];
+                if (string.IsNullOrEmpty(t.FileName) || fileStart.ContainsKey(t.FileName)) continue;
+                string path = System.IO.Path.IsPathRooted(t.FileName)
+                    ? t.FileName : System.IO.Path.Combine(cueDirectory, t.FileName);
+                int size = t.Mode.StartsWith("AUDIO", StringComparison.OrdinalIgnoreCase) ? 2352 : (t.Mode.EndsWith("/2048", StringComparison.OrdinalIgnoreCase) ? 2048 : 2352);
+                FileStream stream = string.Equals(System.IO.Path.GetFullPath(path), System.IO.Path.GetFullPath(dataBinPath), StringComparison.OrdinalIgnoreCase)
+                    ? dataStream : null;
+                long length;
+                if (stream != null) length = stream.Length;
+                else if (File.Exists(path)) length = new FileInfo(path).Length;
+                else length = 0;
+                fileStart[t.FileName] = (int)cumulative;
+                fileStreams[t.FileName] = stream;
+                fileSources[t.FileName] = new AudioSource { Stream = stream, StartLba = (int)cumulative, Sectors = (int)(length / size) };
+                cumulative += length / size;
+            }
+
+            int origin = fileStart[dataTrack.FileName] + dataTrack.Index01;
+            var list = new List<DiscTrack>();
+            for (int i = 0; i < cue.Count; i++)
+            {
+                CueTrack t = cue[i];
+                if (string.IsNullOrEmpty(t.FileName)) continue;
+                int start = fileStart[t.FileName] + t.Index01 - origin;
+                int region = fileStart[t.FileName] + (t.Index00 >= 0 ? t.Index00 : t.Index01) - origin;
+                bool audio = !IsDataTrack(t.Mode);
+                AudioSource source = null;
+                if (audio)
+                {
+                    source = fileSources[t.FileName];
+                    if (source.Stream == null)
+                    {
+                        string path = System.IO.Path.IsPathRooted(t.FileName)
+                            ? t.FileName : System.IO.Path.Combine(cueDirectory, t.FileName);
+                        if (File.Exists(path))
+                        {
+                            source.Stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                            fileStreams[t.FileName] = source.Stream;
+                        }
+                    }
+                    if (source.Stream == null) source = null;
+                }
+                list.Add(new DiscTrack { Number = i + 1, IsAudio = audio, StartLba = start, RegionStart = region, Source = source });
+            }
+            if (list.Count == 0) return;
+
+            int total = (int)cumulative - origin;
+            for (int i = 0; i < list.Count; i++)
+                list[i].EndLba = i + 1 < list.Count ? list[i + 1].RegionStart : total;
+            // track data tidak boleh melebihi isi filenya
+            _tracks.Clear();
+            _tracks.AddRange(list);
+            foreach (AudioSource s in fileSources.Values)
+                if (s.Stream != null && s.Stream != dataStream) _audioSources.Add(s);
+            TotalSectors = Math.Max(total, SectorCount);
         }
 
         private static bool IsDataTrack(string mode)
@@ -436,6 +577,8 @@ namespace oraISO.Emulation.Cd
         public void Dispose()
         {
             _stream.Dispose();
+            foreach (AudioSource s in _audioSources)
+                if (s.Stream != null && s.Stream != _stream) s.Stream.Dispose();
             if (!string.IsNullOrEmpty(_temporaryPath)) TryDelete(_temporaryPath);
         }
 

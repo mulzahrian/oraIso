@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <Import Project="$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props" Condition="Exists('$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props')" />
   <PropertyGroup>
@@ -50,10 +50,29 @@
     <Compile Include="Emulation\Dma.cs" />
     <Compile Include="Emulation\Emulator.cs" />
     <Compile Include="Emulation\Graphics\Gpu.cs" />
+    <Compile Include="Emulation\ICpuBus.cs" />
+    <Compile Include="Emulation\IConsoleCore.cs" />
     <Compile Include="Emulation\InterruptController.cs" />
     <Compile Include="Emulation\Peripherals\Mdec.cs" />
     <Compile Include="Emulation\Peripherals\Pad.cs" />
     <Compile Include="Emulation\Peripherals\Spu.cs" />
+    <Compile Include="Emulation\Ps2\Cdvd.cs" />
+    <Compile Include="Emulation\Ps2\Gif.cs" />
+    <Compile Include="Emulation\Ps2\Gs.cs" />
+    <Compile Include="Emulation\Ps2\Gs.Display.cs" />
+    <Compile Include="Emulation\Ps2\Gs.Draw.cs" />
+    <Compile Include="Emulation\Ps2\Gs.Memory.cs" />
+    <Compile Include="Emulation\Ps2\Sio2.cs" />
+    <Compile Include="Emulation\Ps2\Vif.cs" />
+    <Compile Include="Emulation\Ps2\Vu.cs" />
+    <Compile Include="Emulation\Ps2\Vu.Lower.cs" />
+    <Compile Include="Emulation\Ps2\IopBus.cs" />
+    <Compile Include="Emulation\Ps2\SifDma.cs" />
+    <Compile Include="Emulation\Ps2\Ps2Bus.cs" />
+    <Compile Include="Emulation\Ps2\Ps2Emulator.cs" />
+    <Compile Include="Emulation\Ps2\R5900.cs" />
+    <Compile Include="Emulation\Ps2\R5900.Fpu.cs" />
+    <Compile Include="Emulation\Ps2\R5900.Mmi.cs" />
     <Compile Include="Emulation\Timers.cs" />
     <Compile Include="Infrastructure\AppSettings.cs" />
     <Compile Include="Infrastructure\Log.cs" />

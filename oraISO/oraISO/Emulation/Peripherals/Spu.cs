@@ -1,13 +1,13 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
 namespace oraISO.Emulation.Peripherals
 {
     /// <summary>
-    /// Implementasi audio SPU dasar: 24 voice ADPCM, SPU RAM, DMA dan mixer PCM.
-    /// ADSR dan XA streaming belum sepenuhnya direplikasi, tetapi voice audio
-    /// yang umum dipakai game sudah dapat diputar ke perangkat suara Windows.
+    /// SPU: 24 voice ADPCM dengan ADSR, SPU RAM, DMA, flag ENDX, IRQ SPU, loop-start flag,
+    /// input CD (XA/CD-DA) dan mixer PCM ke perangkat suara Windows. Reverb, noise, dan
+    /// pitch modulation belum ada.
     /// </summary>
     public sealed class Spu : IDisposable
     {
@@ -15,6 +15,9 @@ namespace oraISO.Emulation.Peripherals
         private const int SpuRamSize = 512 * 1024;
         private const int SampleRate = 44100;
         private const int CpuClock = 33868800;
+        private const int PhaseAttack = 0, PhaseDecay = 1, PhaseSustain = 2, PhaseRelease = 3;
+
+        private readonly InterruptController _irq;
         private readonly ushort[] _regs = new ushort[0x200];
         private readonly byte[] _ram = new byte[SpuRamSize];
         private readonly Voice[] _voices = new Voice[VoiceCount];
@@ -25,9 +28,11 @@ namespace oraISO.Emulation.Peripherals
         private double _sampleAccumulator;
         private ushort _transferAddress;
         private int _currentTransferByte;
+        private bool _irqFlag;
 
-        public Spu()
+        public Spu(InterruptController irq)
         {
+            _irq = irq;
             for (int i = 0; i < _voices.Length; i++) _voices[i] = new Voice();
             _output = new AudioOutput(SampleRate);
         }
@@ -44,7 +49,18 @@ namespace oraISO.Emulation.Peripherals
 
         private uint ReadReg(uint o)
         {
-            if (o == 0x1AE) return (uint)(_regs[0x1AA >> 1] & 0x3F); // SPUSTAT
+            if (o == 0x1AE) return (uint)((_regs[0x1AA >> 1] & 0x3F) | (_irqFlag ? 0x40 : 0));   // SPUSTAT
+            if (o == 0x19C || o == 0x19E)
+            {
+                // ENDX: voice yang sudah mencapai blok akhir
+                int shift = o == 0x19E ? 16 : 0;
+                uint bits = 0;
+                for (int i = 0; i < 16 && i + shift < VoiceCount; i++)
+                    if (_voices[i + shift].EndFlag) bits |= 1u << i;
+                return bits;
+            }
+            if (o < 0x180 && (o & 0xF) == 0x0C)
+                return (uint)_voices[o >> 4].EnvLevel;     // volume ADSR saat ini
             return _regs[o >> 1];
         }
 
@@ -70,8 +86,10 @@ namespace oraISO.Emulation.Peripherals
                 _regs[o >> 1] = value;
                 return;
             }
+            if (o == 0x19C || o == 0x19E || o == 0x1AE) return;   // read-only
             _regs[o >> 1] = value;
-            if (o == 0x188 || o == 0x18A) KeyOn(value, o == 0x18A ? 16 : 0);
+            if (o == 0x1AA && (value & 0x40) == 0) _irqFlag = false;   // matikan IRQ SPU = acknowledge
+            else if (o == 0x188 || o == 0x18A) KeyOn(value, o == 0x18A ? 16 : 0);
             else if (o == 0x18C || o == 0x18E) KeyOff(value, o == 0x18E ? 16 : 0);
         }
 
@@ -84,7 +102,15 @@ namespace oraISO.Emulation.Peripherals
         private void KeyOff(ushort mask, int shift)
         {
             for (int i = 0; i < 16 && i + shift < VoiceCount; i++)
-                if ((mask & (1 << i)) != 0) _voices[i + shift].Active = false;
+                if ((mask & (1 << i)) != 0)
+                {
+                    Voice v = _voices[i + shift];
+                    if (v.Active)
+                    {
+                        v.EnvPhase = PhaseRelease;
+                        v.EnvCounter = 0;
+                    }
+                }
         }
 
         private void StartVoice(int index)
@@ -92,19 +118,32 @@ namespace oraISO.Emulation.Peripherals
             Voice v = _voices[index];
             int baseOffset = index * 0x10;
             v.Active = true;
+            v.EndFlag = false;
             v.Address = (ReadRegister(baseOffset + 0x06) << 3) & (SpuRamSize - 1);
             v.RepeatAddress = (ReadRegister(baseOffset + 0x0E) << 3) & (SpuRamSize - 1);
             v.Pitch = ReadRegister(baseOffset + 0x04);
-            if (v.Pitch == 0) v.Pitch = 0x1000;
             v.Phase = 0;
             v.SampleIndex = 28;
             v.Previous1 = 0;
             v.Previous2 = 0;
+            v.EnvPhase = PhaseAttack;
+            v.EnvLevel = 0;
+            v.EnvCounter = 0;
         }
 
         private ushort ReadRegister(int byteOffset)
         {
             return _regs[(byteOffset & 0x3FE) >> 1];
+        }
+
+        private void CheckIrq(int byteAddress)
+        {
+            ushort control = _regs[0x1AA >> 1];
+            if ((control & 0x8040) != 0x8040) return;        // SPU enable + IRQ enable
+            if ((byteAddress >> 3) != _regs[0x1A4 >> 1]) return;
+            if (_irqFlag) return;
+            _irqFlag = true;
+            _irq.Raise(InterruptController.Spu);
         }
 
         public uint ReadDmaWord()
@@ -123,6 +162,7 @@ namespace oraISO.Emulation.Peripherals
         private ushort ReadDmaHalfword()
         {
             int address = _currentTransferByte & (SpuRamSize - 2);
+            CheckIrq(address);
             ushort value = (ushort)(_ram[address] | (_ram[address + 1] << 8));
             _currentTransferByte = (_currentTransferByte + 2) & (SpuRamSize - 1);
             return value;
@@ -131,6 +171,7 @@ namespace oraISO.Emulation.Peripherals
         private void WriteDmaHalfword(ushort value)
         {
             int address = _currentTransferByte & (SpuRamSize - 2);
+            CheckIrq(address);
             _ram[address] = (byte)value;
             _ram[address + 1] = (byte)(value >> 8);
             _currentTransferByte = (_currentTransferByte + 2) & (SpuRamSize - 1);
@@ -151,30 +192,48 @@ namespace oraISO.Emulation.Peripherals
         {
             int left = 0;
             int right = 0;
+
+            // input CD (XA / CD-DA): hanya terdengar jika CD audio enable (SPUCNT bit 0) menyala
             if (_xaQueue.Count >= 2)
             {
-                left = _xaQueue.Dequeue();
-                right = _xaQueue.Dequeue();
+                int cdLeft = _xaQueue.Dequeue();
+                int cdRight = _xaQueue.Dequeue();
+                if ((_regs[0x1AA >> 1] & 1) != 0)
+                {
+                    left += cdLeft * (short)_regs[0x1B0 >> 1] >> 15;
+                    right += cdRight * (short)_regs[0x1B2 >> 1] >> 15;
+                }
             }
+
             for (int i = 0; i < VoiceCount; i++)
             {
                 Voice v = _voices[i];
                 if (!v.Active) continue;
 
                 short sample = NextSample(v);
+                StepEnvelope(v, i);
+                if (!v.Active) continue;
+
                 int baseOffset = i * 0x10;
                 int volumeLeft = DecodeVolume(ReadRegister(baseOffset));
                 int volumeRight = DecodeVolume(ReadRegister(baseOffset + 0x02));
-                left += sample * volumeLeft / 0x7FFF;
-                right += sample * volumeRight / 0x7FFF;
-                v.Phase += v.Pitch / 4096.0;
+                int shaped = sample * v.EnvLevel >> 15;
+                left += shaped * volumeLeft >> 15;
+                right += shaped * volumeRight >> 15;
+
+                int pitch = v.Pitch > 0x3FFF ? 0x3FFF : v.Pitch;
+                v.Phase += pitch / 4096.0;
                 while (v.Phase >= 1.0)
                 {
                     v.Phase -= 1.0;
                     v.SampleIndex++;
                     if (v.SampleIndex >= 28) DecodeBlock(v);
+                    if (!v.Active) break;
                 }
             }
+
+            left = (int)((long)left * DecodeVolume(_regs[0x180 >> 1]) >> 15);
+            right = (int)((long)right * DecodeVolume(_regs[0x182 >> 1]) >> 15);
 
             if (_mixFrames == _mixBuffer.Length / 2) FlushMixBuffer();
             _mixBuffer[_mixFrames * 2] = Clamp16(left);
@@ -214,15 +273,27 @@ namespace oraISO.Emulation.Peripherals
             }
         }
 
+        /// <summary>CD-DA: satu sektor audio raw 2352 byte = 588 frame stereo 16-bit 44.1 kHz.</summary>
+        public void QueueCddaSector(byte[] raw)
+        {
+            while (_xaQueue.Count > SampleRate * 2) _xaQueue.Dequeue();
+            for (int i = 0; i + 3 < 2352; i += 4)
+            {
+                _xaQueue.Enqueue((short)(raw[i] | (raw[i + 1] << 8)));
+                _xaQueue.Enqueue((short)(raw[i + 2] | (raw[i + 3] << 8)));
+            }
+        }
+
         private static short Interpolate(short a, short b, double fraction)
         {
             return Clamp16((int)(a + (b - a) * fraction));
         }
 
+        /// <summary>Volume tetap 15-bit (-0x8000..0x7FFE). Mode sweep didekati dengan volume penuh.</summary>
         private static int DecodeVolume(ushort value)
         {
-            // Mode volume bertanda diabaikan sementara agar output tetap audible.
-            return value & 0x7FFF;
+            if ((value & 0x8000) != 0) return 0x7FFE;
+            return (short)(value << 1);
         }
 
         private short NextSample(Voice v)
@@ -231,15 +302,87 @@ namespace oraISO.Emulation.Peripherals
             return v.Samples[v.SampleIndex];
         }
 
+        // ------------------------------------------------------------ ADSR
+
+        private void StepEnvelope(Voice v, int index)
+        {
+            int baseOffset = index * 0x10;
+            ushort adsr1 = ReadRegister(baseOffset + 0x08);
+            ushort adsr2 = ReadRegister(baseOffset + 0x0A);
+
+            bool exponential, decrease;
+            int shift, step;
+            switch (v.EnvPhase)
+            {
+                case PhaseAttack:
+                    exponential = (adsr1 & 0x8000) != 0;
+                    decrease = false;
+                    shift = (adsr1 >> 10) & 0x1F;
+                    step = 7 - ((adsr1 >> 8) & 3);
+                    break;
+                case PhaseDecay:
+                    exponential = true;
+                    decrease = true;
+                    shift = (adsr1 >> 4) & 0xF;
+                    step = -8;
+                    break;
+                case PhaseSustain:
+                    exponential = (adsr2 & 0x8000) != 0;
+                    decrease = (adsr2 & 0x4000) != 0;
+                    shift = (adsr2 >> 8) & 0x1F;
+                    step = decrease ? -8 + ((adsr2 >> 6) & 3) : 7 - ((adsr2 >> 6) & 3);
+                    break;
+                default:
+                    exponential = (adsr2 & 0x20) != 0;
+                    decrease = true;
+                    shift = adsr2 & 0x1F;
+                    step = -8;
+                    break;
+            }
+
+            int cycles = 1 << Math.Max(0, shift - 11);
+            int stepValue = step << Math.Max(0, 11 - shift);
+            if (exponential)
+            {
+                if (!decrease && v.EnvLevel > 0x6000) cycles <<= 2;
+                if (decrease) stepValue = (stepValue * v.EnvLevel) >> 15;
+            }
+
+            if (++v.EnvCounter >= cycles)
+            {
+                v.EnvCounter = 0;
+                int level = v.EnvLevel + stepValue;
+                v.EnvLevel = level < 0 ? 0 : (level > 0x7FFF ? 0x7FFF : level);
+            }
+
+            switch (v.EnvPhase)
+            {
+                case PhaseAttack:
+                    if (v.EnvLevel >= 0x7FFF) { v.EnvPhase = PhaseDecay; v.EnvCounter = 0; }
+                    break;
+                case PhaseDecay:
+                    if (v.EnvLevel <= ((adsr1 & 0xF) + 1) * 0x800) { v.EnvPhase = PhaseSustain; v.EnvCounter = 0; }
+                    break;
+                case PhaseRelease:
+                    if (v.EnvLevel <= 0) { v.Active = false; v.EnvLevel = 0; }
+                    break;
+            }
+        }
+
+        // ------------------------------------------------------------ ADPCM
+
         private void DecodeBlock(Voice v)
         {
             int address = v.Address & (SpuRamSize - 16);
+            CheckIrq(address);
             byte header = _ram[address];
             byte flags = _ram[address + 1];
             int range = header & 0x0F;
             int filter = (header >> 4) & 0x0F;
             if (range > 12) range = 12;
             if (filter > 4) filter = 0;
+
+            if ((flags & 4) != 0) v.RepeatAddress = address;     // loop start
 
             int f1 = Filter1[filter];
             int f2 = Filter2[filter];
@@ -256,11 +399,10 @@ namespace oraISO.Emulation.Peripherals
                 v.Previous1 = sample;
             }
 
-            bool end = (flags & 1) != 0;
-            bool loop = (flags & 2) != 0;
-            if (end)
+            if ((flags & 1) != 0)
             {
-                if (loop)
+                v.EndFlag = true;
+                if ((flags & 2) != 0)
                 {
                     v.Address = v.RepeatAddress;
                     v.SampleIndex = 0;
@@ -268,6 +410,7 @@ namespace oraISO.Emulation.Peripherals
                 else
                 {
                     v.Active = false;
+                    v.EnvLevel = 0;
                     v.SampleIndex = 0;
                 }
             }
@@ -301,6 +444,7 @@ namespace oraISO.Emulation.Peripherals
         private sealed class Voice
         {
             public bool Active;
+            public bool EndFlag;
             public int Address;
             public int RepeatAddress;
             public ushort Pitch;
@@ -308,6 +452,9 @@ namespace oraISO.Emulation.Peripherals
             public int SampleIndex = 28;
             public int Previous1;
             public int Previous2;
+            public int EnvPhase;
+            public int EnvLevel;
+            public int EnvCounter;
             public readonly short[] Samples = new short[28];
         }
 
