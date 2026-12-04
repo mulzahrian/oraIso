@@ -107,7 +107,7 @@ namespace oraISO.UI
             foreach (string name in new[] { "PS1", "PS2" })
             {
                 string value = name;
-                var item = new ToolStripMenuItem(value == "PS1" ? "PlayStation 1" : "PlayStation 2 (tahap awal)")
+                var item = new ToolStripMenuItem(value == "PS1" ? "PlayStation 1" : "PlayStation 2 (In Progress)")
                     { Checked = AppSettings.Console == value };
                 item.Click += (s, e) =>
                 {
@@ -417,7 +417,7 @@ namespace oraISO.UI
             {
                 AutoSize = true,
                 Location = new Point(117, 13),
-                Text = "PlayStation 1 Emulator",
+                Text = " PlayStation Emulator",
                 ForeColor = Color.FromArgb(190, 169, 245),
                 BackColor = Color.Transparent,
                 Font = new Font("Segoe UI", 8f, FontStyle.Regular)
