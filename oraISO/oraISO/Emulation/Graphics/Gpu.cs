@@ -90,6 +90,37 @@ namespace oraISO.Emulation.Graphics
             _scanline = line;
         }
 
+        /// <summary>Video mode PAL (GP1 08h bit 3).</summary>
+        public bool IsPal
+        {
+            get { return (_dispMode & 0x08) != 0; }
+        }
+
+        // statistik untuk log diagnostik
+        public int StatPoly, StatLine, StatRect, StatFill, StatCopy, StatUpload;
+
+        public void ResetStats()
+        {
+            StatPoly = StatLine = StatRect = StatFill = StatCopy = StatUpload = 0;
+        }
+
+        /// <summary>Ringkasan state display/draw untuk log diagnostik.</summary>
+        public string DescribeState()
+        {
+            int nonBlack = 0;
+            for (int y = 0; y < 240; y++)
+            {
+                int row = ((_dispY + y) & 511) * 1024;
+                for (int x = 0; x < 320; x += 4)
+                    if (Vram[row + ((_dispX + x) & 1023)] != 0) nonBlack++;
+            }
+            return "disp=(" + _dispX + "," + _dispY + ") mode=0x" + _dispMode.ToString("X2") +
+                   " off=" + (_dispDisabled ? "Y" : "N") +
+                   " da=(" + _daLeft + "," + _daTop + ")-(" + _daRight + "," + _daBottom + ")" +
+                   " ofs=(" + _offX + "," + _offY + ") tp=(" + _texX + "," + _texY + "," + _texDepth + ")" +
+                   " nonblack~" + nonBlack;
+        }
+
         public void EndFrame()
         {
             _field = !_field;
@@ -136,7 +167,7 @@ namespace oraISO.Emulation.Graphics
             s |= 1u << 28;   // siap menerima DMA block
             s |= (uint)_dmaDir << 29;
 
-            bool vblank = _scanline >= 240;
+            bool vblank = _scanline >= (IsPal ? 288 : 240);
             bool interlaced = (_dispMode & 0x24) == 0x24;
             if (!vblank)
             {
@@ -255,12 +286,12 @@ namespace oraISO.Emulation.Graphics
         {
             uint cmd = _fifo[0] >> 24;
 
-            if (cmd >= 0x20 && cmd <= 0x3F) DrawPolygon(cmd);
-            else if (cmd >= 0x40 && cmd <= 0x5F) DrawLineCmd(cmd);
-            else if (cmd >= 0x60 && cmd <= 0x7F) DrawRectCmd(cmd);
-            else if (cmd == 0x02) FillRect();
-            else if (cmd >= 0x80 && cmd <= 0x9F) CopyVramToVram();
-            else if (cmd >= 0xA0 && cmd <= 0xBF) BeginCpuToVram();
+            if (cmd >= 0x20 && cmd <= 0x3F) { StatPoly++; DrawPolygon(cmd); }
+            else if (cmd >= 0x40 && cmd <= 0x5F) { StatLine++; DrawLineCmd(cmd); }
+            else if (cmd >= 0x60 && cmd <= 0x7F) { StatRect++; DrawRectCmd(cmd); }
+            else if (cmd == 0x02) { StatFill++; FillRect(); }
+            else if (cmd >= 0x80 && cmd <= 0x9F) { StatCopy++; CopyVramToVram(); }
+            else if (cmd >= 0xA0 && cmd <= 0xBF) { StatUpload++; BeginCpuToVram(); }
             else if (cmd >= 0xC0 && cmd <= 0xDF) BeginVramToCpu();
             else
             {
@@ -403,6 +434,9 @@ namespace oraISO.Emulation.Graphics
             long bias2 = (e2dy < 0 || (e2dy == 0 && e2dx > 0)) ? 0 : 1;
 
             int flatR = _vr[a], flatG = _vg[a], flatB = _vb[a];
+            // perkalian dengan 1/area jauh lebih murah daripada pembagian long per piksel
+            double invArea = 1.0 / area;
+            const double Eps = 1e-9;
 
             for (int y = minY; y <= maxY; y++)
             {
@@ -414,15 +448,15 @@ namespace oraISO.Emulation.Graphics
                         int r = flatR, g = flatG, bl = flatB;
                         if (gour)
                         {
-                            r = (int)((w0 * _vr[a] + w1 * _vr[b] + w2 * _vr[c]) / area);
-                            g = (int)((w0 * _vg[a] + w1 * _vg[b] + w2 * _vg[c]) / area);
-                            bl = (int)((w0 * _vb[a] + w1 * _vb[b] + w2 * _vb[c]) / area);
+                            r = (int)((w0 * _vr[a] + w1 * _vr[b] + w2 * _vr[c]) * invArea + Eps);
+                            g = (int)((w0 * _vg[a] + w1 * _vg[b] + w2 * _vg[c]) * invArea + Eps);
+                            bl = (int)((w0 * _vb[a] + w1 * _vb[b] + w2 * _vb[c]) * invArea + Eps);
                         }
                         int u = 0, v = 0;
                         if (tex)
                         {
-                            u = (int)((w0 * _vu[a] + w1 * _vu[b] + w2 * _vu[c]) / area);
-                            v = (int)((w0 * _vv[a] + w1 * _vv[b] + w2 * _vv[c]) / area);
+                            u = (int)((w0 * _vu[a] + w1 * _vu[b] + w2 * _vu[c]) * invArea + Eps);
+                            v = (int)((w0 * _vv[a] + w1 * _vv[b] + w2 * _vv[c]) * invArea + Eps);
                         }
                         ShadePixel(x, y, r, g, bl, u, v, tex, semi, raw);
                     }

@@ -55,3 +55,6 @@ CodeCoverage/
 *.VisualState.xml
 TestResult.xml
 nunit-*.xml
+
+# PCSX2 (emulator pihak ketiga, hanya dipakai opsional lewat menu Konsol; bukan bagian dari project ini)
+oraISO/oraISO/Emulation/pcsx2/

@@ -7,6 +7,7 @@ using System.Linq;
 using System.Threading;
 using System.Windows.Forms;
 using oraISO.Emulation;
+using oraISO.Emulation.Ps2;
 using oraISO.Infrastructure;
 
 namespace oraISO.UI
@@ -46,7 +47,7 @@ namespace oraISO.UI
         private bool _dragging;
         private Point _dragOffset;
 
-        private Emulator _emu;
+        private IConsoleCore _emu;
         private Thread _thread;
         private volatile bool _stop;
         private volatile bool _paused;
@@ -55,7 +56,7 @@ namespace oraISO.UI
         public MainForm()
         {
             ApplyKeyboardBindings();
-            Text = "oraISO - PS1 Emulator (eksperimental)";
+            Text = "oraISO - Emulator PS1 / PS2 (eksperimental)";
             ClientSize = new Size(640, 480 + 48 + 78);
             MinimumSize = new Size(400, 418);
             StartPosition = FormStartPosition.CenterScreen;
@@ -100,6 +101,193 @@ namespace oraISO.UI
             FormClosing += OnFormClosing;
         }
 
+        private ToolStripMenuItem BuildConsoleMenu()
+        {
+            var consoleMenu = new ToolStripMenuItem("&Konsol");
+            foreach (string name in new[] { "PS1", "PS2" })
+            {
+                string value = name;
+                var item = new ToolStripMenuItem(value == "PS1" ? "PlayStation 1" : "PlayStation 2 (tahap awal)")
+                    { Checked = AppSettings.Console == value };
+                item.Click += (s, e) =>
+                {
+                    AppSettings.Console = value;
+                    AppSettings.Save();
+                    foreach (ToolStripMenuItem other in consoleMenu.DropDownItems) other.Checked = other == item;
+                    _lblStatus.Text = "Konsol: " + value + ". Tekan Emulasi > Mulai / Reset (F5) untuk menjalankan.";
+                };
+                consoleMenu.DropDownItems.Add(item);
+            }
+            consoleMenu.DropDownItems.Add(new ToolStripSeparator());
+            consoleMenu.DropDownItems.Add("Jalankan game PS2 dengan &PCSX2...", null, (s, e) => LaunchPcsx2());
+            consoleMenu.DropDownItems.Add("Atur lokasi PCSX2...", null, (s, e) => ChoosePcsx2(false));
+            return consoleMenu;
+        }
+
+        // ------------------------------------------------------------ PCSX2
+
+        private static readonly string[] Pcsx2ExeNames = { "pcsx2-qt.exe", "pcsx2.exe", "pcsx2x64.exe", "pcsx2-avx2.exe" };
+
+        private static string FindPcsx2()
+        {
+            if (!string.IsNullOrEmpty(AppSettings.Pcsx2Path) && File.Exists(AppSettings.Pcsx2Path)) return AppSettings.Pcsx2Path;
+
+            var directories = new List<string>();
+            directories.Add(Path.Combine(Application.StartupPath, "Emulation", "pcsx2"));
+            directories.Add(Path.GetFullPath(Path.Combine(Application.StartupPath, "..", "..", "Emulation", "pcsx2")));
+            foreach (Environment.SpecialFolder folder in new[] { Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86 })
+            {
+                string root = Environment.GetFolderPath(folder);
+                if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) continue;
+                directories.Add(Path.Combine(root, "PCSX2"));
+                try { directories.AddRange(Directory.GetDirectories(root, "PCSX2*")); } catch { }
+            }
+
+            foreach (string directory in directories)
+            {
+                if (!Directory.Exists(directory)) continue;
+                foreach (string name in Pcsx2ExeNames)
+                {
+                    string candidate = Path.Combine(directory, name);
+                    if (File.Exists(candidate)) return candidate;
+                }
+            }
+            return null;
+        }
+
+        private string ChoosePcsx2(bool silent)
+        {
+            using (var dlg = new OpenFileDialog())
+            {
+                dlg.Title = "Pilih pcsx2-qt.exe (atau pcsx2.exe)";
+                dlg.Filter = "PCSX2 (*.exe)|*.exe|Semua file (*.*)|*.*";
+                if (dlg.ShowDialog(this) != DialogResult.OK) return null;
+                AppSettings.Pcsx2Path = dlg.FileName;
+                AppSettings.Save();
+                if (!silent) _lblStatus.Text = "PCSX2: " + dlg.FileName;
+                return dlg.FileName;
+            }
+        }
+
+        private void LaunchPcsx2()
+        {
+            string exe = FindPcsx2();
+            if (exe == null)
+            {
+                MessageBox.Show(this, "PCSX2 tidak ditemukan. Pilih lokasi pcsx2-qt.exe (atau pcsx2.exe).\n\n" +
+                    "PCSX2 juga perlu BIOS PS2 yang sudah diatur di PCSX2 sendiri.", "oraISO");
+                exe = ChoosePcsx2(true);
+                if (exe == null) return;
+            }
+
+            // ISO yang terakhir dipilih lewat File > Buka ISO; kalau belum ada, pakai ISO PS2 tersimpan atau tanya.
+            string iso = AppSettings.ChosenIso;
+            if (string.IsNullOrEmpty(iso) || !File.Exists(iso)) iso = AppSettings.Ps2Iso;
+            if (string.IsNullOrEmpty(iso) || !File.Exists(iso))
+            {
+                using (var dlg = new OpenFileDialog())
+                {
+                    dlg.Title = "Pilih image game PS2";
+                    dlg.Filter = "Image disc PS2 (*.iso;*.bin;*.img;*.cue;*.chd;*.cso;*.gz;*.mdf;*.nrg)|*.iso;*.bin;*.img;*.cue;*.chd;*.cso;*.gz;*.mdf;*.nrg|Semua file (*.*)|*.*";
+                    if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                    iso = dlg.FileName;
+                }
+                AppSettings.ChosenIso = iso;
+                AppSettings.Save();
+            }
+
+            // PCSX2 2.x (Qt): -batch menutup UI daftar game dan langsung memulai; "--" memisahkan path game.
+            // PCSX2 1.6 (wxWidgets): --nogui langsung memulai game.
+            bool qt = Path.GetFileName(exe).IndexOf("qt", StringComparison.OrdinalIgnoreCase) >= 0;
+            string args = qt ? "-batch -- \"" + iso + "\"" : "--nogui \"" + iso + "\"";
+
+            try
+            {
+                StopThread();      // hentikan emulator internal supaya tidak berjalan bersamaan
+                SyncPcsx2Keyboard(exe);
+                Process.Start(new ProcessStartInfo(exe, args) { WorkingDirectory = Path.GetDirectoryName(exe), UseShellExecute = false });
+                _lblStatus.Text = "PCSX2 dijalankan: " + Path.GetFileName(iso);
+                Log.Write("PCSX2: " + exe + " " + args);
+            }
+            catch (Exception ex)
+            {
+                Log.Write(ex.ToString());
+                MessageBox.Show(this, ex.Message, "Gagal menjalankan PCSX2");
+            }
+        }
+
+        /// <summary>Nama tombol keyboard menurut Qt (format PCSX2.ini), atau null kalau tidak didukung.</summary>
+        private static string Pcsx2KeyName(Keys key)
+        {
+            string name = key.ToString();
+            if (name.Length == 1 && name[0] >= 'A' && name[0] <= 'Z') return name;
+            if (name.Length == 2 && name[0] == 'D' && char.IsDigit(name[1])) return name.Substring(1);
+            switch (key)
+            {
+                case Keys.Back: return "Backspace";
+                case Keys.Enter: return "Return";
+                case Keys.Escape: return "Escape";
+                case Keys.Space: return "Space";
+                case Keys.Tab: return "Tab";
+                case Keys.Up: case Keys.Down: case Keys.Left: case Keys.Right:
+                case Keys.Insert: case Keys.Delete: case Keys.Home: case Keys.End:
+                    return name;
+                case Keys.PageUp: return "PgUp";
+                case Keys.PageDown: return "PgDown";
+            }
+            if (name.Length >= 2 && name.Length <= 3 && name[0] == 'F' && char.IsDigit(name[1])) return name;
+            return null;
+        }
+
+        /// <summary>
+        /// Samakan tombol keyboard Pad1 di PCSX2.ini dengan Setting > Keyboard Setting oraISO.
+        /// Tombol lain di Pad1 (stick analog, L3/R3) yang bentrok dengan tombol oraISO dikosongkan.
+        /// </summary>
+        private static void SyncPcsx2Keyboard(string exe)
+        {
+            try
+            {
+                string dir = Path.GetDirectoryName(exe);
+                string ini = File.Exists(Path.Combine(dir, "portable.txt"))
+                    ? Path.Combine(dir, "inis", "PCSX2.ini")
+                    : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "PCSX2", "inis", "PCSX2.ini");
+                if (!File.Exists(ini)) return;      // PCSX2 belum pernah dijalankan; setting dibuat saat pertama kali
+
+                var assigned = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var binding in AppSettings.KeyboardBindings)
+                {
+                    string qt = Pcsx2KeyName(binding.Value);
+                    if (qt != null) assigned[binding.Key] = "Keyboard/" + qt;
+                }
+
+                string[] lines = File.ReadAllLines(ini);
+                bool inPad1 = false;
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    string line = lines[i].Trim();
+                    if (line.StartsWith("["))
+                    {
+                        inPad1 = line == "[Pad1]";
+                        continue;
+                    }
+                    int eq = line.IndexOf('=');
+                    if (!inPad1 || eq <= 0) continue;
+
+                    string key = line.Substring(0, eq).Trim();
+                    string value = line.Substring(eq + 1).Trim();
+                    string wanted;
+                    if (assigned.TryGetValue(key, out wanted)) lines[i] = key + " = " + wanted;
+                    else if (!assigned.ContainsKey(key) && assigned.ContainsValue(value)) lines[i] = key + " = ";
+                }
+                File.WriteAllLines(ini, lines);
+                Log.Write("PCSX2: tombol keyboard disamakan dengan oraISO (" + ini + ")");
+            }
+            catch (Exception ex)
+            {
+                Log.Write("PCSX2: gagal menyamakan tombol keyboard: " + ex.Message);
+            }
+        }
+
         private void BuildMenu()
         {
             var menu = new MenuStrip
@@ -128,6 +316,20 @@ namespace oraISO.UI
             emu.DropDownItems.Add(new ToolStripSeparator());
             emu.DropDownItems.Add(_miFastBoot);
             emu.DropDownItems.Add(_miLimit);
+            var cdSpeed = new ToolStripMenuItem("Kecepatan baca CD");
+            foreach (int speed in new[] { 1, 2, 4, 8 })
+            {
+                int value = speed;
+                var item = new ToolStripMenuItem(value + "x" + (value == 1 ? " (asli)" : ""))
+                    { Checked = AppSettings.CdSpeed == value };
+                item.Click += (s, e) =>
+                {
+                    AppSettings.CdSpeed = value;
+                    foreach (ToolStripMenuItem other in cdSpeed.DropDownItems) other.Checked = other == item;
+                };
+                cdSpeed.DropDownItems.Add(item);
+            }
+            emu.DropDownItems.Add(cdSpeed);
 
             var settings = new ToolStripMenuItem("&Setting");
             settings.DropDownItems.Add("&Keyboard Setting...", null, (s, e) => OpenKeyboardSettings());
@@ -138,11 +340,14 @@ namespace oraISO.UI
                 "Q / E = L1 / R1\nX / C = L2 / R2\nEnter = Start\nBackspace = Select\n\n" +
                 "F5 = Mulai/Reset, F6 = Pause", "Kontrol"));
 
+            var consoleMenu = BuildConsoleMenu();
             menu.Items.Add(file);
+            menu.Items.Add(consoleMenu);
             menu.Items.Add(emu);
             menu.Items.Add(settings);
             menu.Items.Add(help);
             StyleMenuItem(file);
+            StyleMenuItem(consoleMenu);
             StyleMenuItem(emu);
             StyleMenuItem(settings);
             StyleMenuItem(help);
@@ -342,11 +547,13 @@ namespace oraISO.UI
         {
             using (var dlg = new OpenFileDialog())
             {
-                dlg.Title = "Pilih image game PS1";
-                dlg.Filter = "Image disc (*.iso;*.bin;*.img;*.cue;*.ccd;*.sub;*.ecm)|*.iso;*.bin;*.img;*.cue;*.ccd;*.sub;*.ecm|Semua file (*.*)|*.*";
+                bool ps2 = AppSettings.Console == "PS2";
+                dlg.Title = ps2 ? "Pilih image game PS2" : "Pilih image game PS1";
+                dlg.Filter = "Image disc (*.iso;*.bin;*.img;*.cue;*.ccd;*.sub;*.ecm;*.chd;*.cso;*.gz;*.mdf;*.nrg)|*.iso;*.bin;*.img;*.cue;*.ccd;*.sub;*.ecm;*.chd;*.cso;*.gz;*.mdf;*.nrg|Semua file (*.*)|*.*";
                 if (dlg.ShowDialog(this) == DialogResult.OK)
                 {
-                    AppSettings.LastIso = dlg.FileName;
+                    if (ps2) AppSettings.Ps2Iso = dlg.FileName; else AppSettings.LastIso = dlg.FileName;
+                    AppSettings.ChosenIso = dlg.FileName;       // dipakai oleh "Jalankan dengan PCSX2"
                     AppSettings.Save();
                     _lblStatus.Text = "ISO: " + dlg.FileName;
                 }
@@ -401,6 +608,12 @@ namespace oraISO.UI
 
         private void StartEmulation()
         {
+            if (AppSettings.Console == "PS2")
+            {
+                StartPs2();
+                return;
+            }
+
             string autoBios = FindAutoBios();
             if (!string.IsNullOrEmpty(autoBios))
             {
@@ -448,6 +661,89 @@ namespace oraISO.UI
             _miPause.Checked = false;
             _thread = new Thread(EmulationLoop) { IsBackground = true, Name = "oraISO-emu" };
             _thread.Start();
+        }
+
+        private void StartPs2()
+        {
+            string bios = FindPs2Bios();
+            if (bios == null)
+            {
+                MessageBox.Show(this, "BIOS PS2 tidak ditemukan. Letakkan BIOS 4 MB (mis. SCPH-39001) di folder Emulation\\bios\\ps2.", "oraISO");
+                return;
+            }
+            AppSettings.Ps2BiosPath = bios;
+
+            string disc = FindPs2Disc();
+            if (disc != null) AppSettings.Ps2Iso = disc;
+            AppSettings.Save();
+
+            StopThread();
+
+            try
+            {
+                var emu = new Ps2Emulator();
+                emu.LoadBios(bios);
+                if (!string.IsNullOrEmpty(AppSettings.Ps2Iso) && File.Exists(AppSettings.Ps2Iso))
+                    emu.InsertDisc(AppSettings.Ps2Iso);
+                emu.Reset();
+                _emu = emu;
+            }
+            catch (Exception ex)
+            {
+                Log.Write(ex.ToString());
+                MessageBox.Show(this, ex.Message, "Gagal memulai PS2");
+                return;
+            }
+
+            _stop = false;
+            _paused = false;
+            _miPause.Checked = false;
+            _thread = new Thread(EmulationLoop) { IsBackground = true, Name = "oraISO-emu" };
+            _thread.Start();
+        }
+
+        private static IEnumerable<string> GetPs2Directories()
+        {
+            var directories = new List<string>();
+            directories.Add(Path.Combine(Application.StartupPath, "Emulation", "bios", "ps2"));
+            directories.Add(Path.GetFullPath(Path.Combine(Application.StartupPath, "..", "..", "Emulation", "bios", "ps2")));
+            return directories;
+        }
+
+        private static string FindPs2Bios()
+        {
+            if (!string.IsNullOrEmpty(AppSettings.Ps2BiosPath) && File.Exists(AppSettings.Ps2BiosPath)) return AppSettings.Ps2BiosPath;
+            foreach (string directory in GetPs2Directories())
+            {
+                if (!Directory.Exists(directory)) continue;
+                string[] files = Directory.GetFiles(directory, "*.bin");
+                Array.Sort(files, StringComparer.OrdinalIgnoreCase);
+                foreach (string file in files)
+                {
+                    try
+                    {
+                        if (new FileInfo(file).Length == 0x400000) return file;
+                    }
+                    catch { }
+                }
+            }
+            return null;
+        }
+
+        private static string FindPs2Disc()
+        {
+            if (!string.IsNullOrEmpty(AppSettings.Ps2Iso) && File.Exists(AppSettings.Ps2Iso)) return AppSettings.Ps2Iso;
+            foreach (string directory in GetPs2Directories())
+            {
+                if (!Directory.Exists(directory)) continue;
+                foreach (string extension in new[] { ".iso", ".cue", ".img" })
+                {
+                    string[] files = Directory.GetFiles(directory, "*" + extension);
+                    Array.Sort(files, StringComparer.OrdinalIgnoreCase);
+                    if (files.Length > 0) return files[0];
+                }
+            }
+            return null;
         }
 
         private static string FindAutoBios()
@@ -537,7 +833,7 @@ namespace oraISO.UI
 
         private void EmulationLoop()
         {
-            Emulator emu = _emu;
+            IConsoleCore emu = _emu;
             var sw = Stopwatch.StartNew();
             double next = 0;
             int frames = 0;
@@ -554,14 +850,14 @@ namespace oraISO.UI
                 catch (Exception ex)
                 {
                     Log.Write("Crash emulator: " + ex);
-                    Log.Write("PC=" + emu.Cpu.CurrentPc.ToString("X8"));
+                    Log.Write("PC=" + emu.ProgramCounter.ToString("X8"));
                     Log.Flush();
                     SetStatus("Emulator crash: " + ex.Message + " (lihat oraISO.log)");
                     return;
                 }
 
                 int w, h;
-                emu.Gpu.CopyFrame(_pixels, out w, out h);
+                emu.CopyFrame(_pixels, out w, out h);
                 _display.SetFrame(_pixels, w, h);
                 frames++;
 
@@ -571,12 +867,12 @@ namespace oraISO.UI
                     double fps = frames * 1000.0 / (now - fpsStart);
                     frames = 0;
                     fpsStart = now;
-                    SetStatus(emu.BootStatus + "   |   PC=" + emu.Cpu.Pc.ToString("X8"), fps.ToString("0.0") + " FPS");
+                    SetStatus(emu.BootStatus + "   |   PC=" + emu.ProgramCounter.ToString("X8"), fps.ToString("0.0") + " FPS");
                 }
 
                 if (AppSettings.LimitFps)
                 {
-                    next += 1000.0 / 59.94;
+                    next += 1000.0 / emu.FrameRate;
                     double wait = next - sw.Elapsed.TotalMilliseconds;
                     if (wait > 1) Thread.Sleep((int)wait);
                     else if (wait < -100) next = sw.Elapsed.TotalMilliseconds;
@@ -614,7 +910,7 @@ namespace oraISO.UI
                 Keys key = (Keys)(int)m.WParam;
                 int bit;
                 if (KeyMap.TryGetValue(key, out bit))
-                    _emu.Pad.SetButton(bit, m.Msg == WM_KEYDOWN);
+                    _emu.SetButton(bit, m.Msg == WM_KEYDOWN);
             }
             return false;
         }

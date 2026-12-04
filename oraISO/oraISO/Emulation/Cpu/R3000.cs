@@ -8,8 +8,11 @@ namespace oraISO.Emulation.Cpu
     /// </summary>
     public sealed class R3000
     {
-        private readonly Bus _bus;
+        private readonly ICpuBus _bus;
         private readonly Gte _gte;
+
+        /// <summary>Nilai COP0 PRId: 2 untuk PS1, 0x1F untuk IOP PS2.</summary>
+        public uint PRId = 2;
 
         public readonly uint[] R = new uint[32];
         public uint Hi;
@@ -33,7 +36,7 @@ namespace oraISO.Emulation.Cpu
         private uint _curLdReg;
         private uint _curLdVal;
 
-        public R3000(Bus bus, Gte gte)
+        public R3000(ICpuBus bus, Gte gte)
         {
             _bus = bus;
             _gte = gte;
@@ -72,9 +75,12 @@ namespace oraISO.Emulation.Cpu
             _branchPending = false;
             CurrentPc = Pc;
 
-            if (_bus.Irq.Pending) Cause |= 0x400; else Cause &= ~0x400u;
+            if (_bus.IrqPending) Cause |= 0x400; else Cause &= ~0x400u;
             if ((Sr & 1) != 0 && (Cause & Sr & 0xFF00) != 0)
             {
+                // load dari instruksi sebelumnya selesai dulu sebelum masuk handler
+                if (_pendReg != 0) { R[_pendReg] = _pendVal; R[0] = 0; }
+                _pendReg = 0;
                 Exception(0, 0);
                 return;
             }
@@ -149,7 +155,7 @@ namespace oraISO.Emulation.Cpu
                 case 12: return Sr;
                 case 13: return Cause;
                 case 14: return Epc;
-                case 15: return 0x00000002;
+                case 15: return PRId;
                 default: return 0;
             }
         }

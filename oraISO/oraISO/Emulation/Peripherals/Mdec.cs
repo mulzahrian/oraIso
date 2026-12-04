@@ -4,25 +4,34 @@ using System.Collections.Generic;
 namespace oraISO.Emulation.Peripherals
 {
     /// <summary>
-    /// MDEC dasar PS1: menerima RLE macroblock melalui DMA0 dan mengeluarkan
-    /// bitmap hasil IDCT melalui DMA1. Cukup untuk video STR/FMVs umum.
+    /// MDEC PS1. Menerima command + bitstream RLE lewat DMA0 / port data, men-decode
+    /// macroblock (IDCT + konversi YCbCr -> RGB) dan menyimpan hasilnya di FIFO output untuk DMA1.
+    /// Urutan blok macroblock berwarna: Cr, Cb, Y1, Y2, Y3, Y4. Output 15/24-bit berupa
+    /// 16x16 piksel raster per macroblock; output 4/8-bit monokrom berupa blok 8x8.
     /// </summary>
     public sealed class Mdec
     {
         private const ushort EndBlock = 0xFE00;
+
         private readonly Queue<uint> _output = new Queue<uint>();
-        private readonly List<ushort> _parameters = new List<ushort>();
+        private readonly List<uint> _params = new List<uint>();
         private readonly byte[] _quantLuma = new byte[64];
         private readonly byte[] _quantChroma = new byte[64];
         private readonly short[] _scale = new short[64];
+
         private int _command;
-        private int _remaining;
-        private bool _parameterBytes;
+        private int _wordsLeft;
         private int _outputDepth;
         private bool _signedOutput;
         private bool _setBit15;
         private bool _dmaInEnabled;
         private bool _dmaOutEnabled;
+
+        // blok & buffer kerja (dipakai ulang agar tidak membebani GC)
+        private readonly int[][] _blocks = { new int[64], new int[64], new int[64], new int[64], new int[64], new int[64] };
+        private readonly int[] _tmp = new int[64];
+        private readonly double[] _row = new double[8];
+        private readonly byte[] _pixels = new byte[16 * 16 * 3];
 
         private static readonly int[] ZigZag =
         {
@@ -36,7 +45,8 @@ namespace oraISO.Emulation.Peripherals
             53, 60, 61, 54, 47, 55, 62, 63
         };
 
-        private static readonly double[,] Cosine = BuildCosine();
+        // Idct[x, u] = c(u) / 2 * cos((2x + 1) u pi / 16)
+        private static readonly double[,] Idct = BuildIdct();
 
         public Mdec()
         {
@@ -50,28 +60,47 @@ namespace oraISO.Emulation.Peripherals
 
         public uint ReadData()
         {
-            return _output.Count > 0 ? _output.Dequeue() : 0;
+            if (_output.Count == 0) { StatEmptyReads++; return 0; }
+            StatOutWords++;
+            return _output.Dequeue();
+        }
+
+        // statistik untuk log diagnostik
+        public int StatDecodeCommands, StatMacroblocks, StatInWords, StatOutWords, StatEmptyReads;
+
+        public void ResetStats()
+        {
+            StatDecodeCommands = StatMacroblocks = StatInWords = StatOutWords = StatEmptyReads = 0;
+        }
+
+        public string DescribeState()
+        {
+            return "wordsLeft=" + _wordsLeft + " queued=" + _output.Count + " depth=" + _outputDepth +
+                   " dmaIn=" + (_dmaInEnabled ? "Y" : "N") + " dmaOut=" + (_dmaOutEnabled ? "Y" : "N");
         }
 
         public uint ReadStatus()
         {
-            uint status = (uint)(_outputDepth & 3) << 25;
+            uint status = 0;
             if (_output.Count == 0) status |= 1u << 31;
-            if (_remaining == 0) status |= 1u << 30;
-            if (_remaining > 0) status |= 1u << 29;
-            if (_dmaInEnabled && _remaining > 0) status |= 1u << 28;
-            if (_dmaOutEnabled && _output.Count > 0) status |= 1u << 27;
+            if (_wordsLeft > 0) status |= 1u << 29;                          // command sibuk menerima parameter
+            if (_dmaInEnabled) status |= 1u << 28;                           // minta data DMA0
+            if (_dmaOutEnabled && _output.Count > 0) status |= 1u << 27;     // data siap untuk DMA1
+            status |= (uint)(_outputDepth & 3) << 25;
             if (_signedOutput) status |= 1u << 24;
             if (_setBit15) status |= 1u << 23;
-            status |= (uint)Math.Min(_remaining, 0xFFFF);
+            status |= 4u << 16;                                              // blok aktif (Y1)
+            status |= (uint)((_wordsLeft - 1) & 0xFFFF);
             return status;
         }
 
         public void WriteData(uint value)
         {
-            if (_remaining > 0)
+            StatInWords++;
+            if (_wordsLeft > 0)
             {
-                ConsumeWord(value);
+                _params.Add(value);
+                if (--_wordsLeft == 0) FinishCommand();
                 return;
             }
             StartCommand(value);
@@ -79,12 +108,7 @@ namespace oraISO.Emulation.Peripherals
 
         public void WriteDmaWord(uint value)
         {
-            if (_remaining == 0 && IsCommand(value))
-            {
-                StartCommand(value);
-                return;
-            }
-            if (_remaining > 0) ConsumeWord(value);
+            WriteData(value);
         }
 
         public void WriteControl(uint value)
@@ -97,115 +121,96 @@ namespace oraISO.Emulation.Peripherals
         private void Reset()
         {
             _output.Clear();
-            _parameters.Clear();
+            _params.Clear();
             _command = 0;
-            _remaining = 0;
-            _parameterBytes = false;
-        }
-
-        private static bool IsCommand(uint value)
-        {
-            int command = (int)((value >> 29) & 7);
-            return command >= 1 && command <= 3;
+            _wordsLeft = 0;
         }
 
         private void StartCommand(uint value)
         {
             _command = (int)((value >> 29) & 7);
-            _outputDepth = (int)((value >> 27) & 3);
-            _signedOutput = (value & (1u << 26)) != 0;
-            _setBit15 = (value & (1u << 25)) != 0;
-            _parameters.Clear();
-            _parameterBytes = false;
+            _params.Clear();
 
-            if (_command == 1)
-                _remaining = (int)(value & 0xFFFF);
-            else if (_command == 2)
+            switch (_command)
             {
-                _parameterBytes = true;
-                _remaining = (value & 1) != 0 ? 64 : 32;
+                case 1:
+                    StatDecodeCommands++;
+                    _outputDepth = (int)((value >> 27) & 3);
+                    _signedOutput = (value & (1u << 26)) != 0;
+                    _setBit15 = (value & (1u << 25)) != 0;
+                    _wordsLeft = (int)(value & 0xFFFF);
+                    break;
+                case 2:
+                    _wordsLeft = (value & 1) != 0 ? 32 : 16;     // 64 byte luma (+ 64 byte chroma)
+                    break;
+                case 3:
+                    _wordsLeft = 32;                              // 64 halfword scale table
+                    break;
+                default:
+                    _wordsLeft = 0;
+                    break;
             }
-            else if (_command == 3)
-                _remaining = 64;
-            else
-                _remaining = 0;
         }
 
-        private void ConsumeWord(uint value)
+        private void FinishCommand()
         {
-            ConsumeHalfword((ushort)value);
-            if (_remaining > 0) ConsumeHalfword((ushort)(value >> 16));
-        }
-
-        private void ConsumeHalfword(ushort value)
-        {
-            if (_remaining <= 0) return;
-            if (_parameterBytes)
+            switch (_command)
             {
-                _parameters.Add((ushort)(value & 0xFF));
-                if (_parameters.Count < _remaining) _parameters.Add((ushort)(value >> 8));
+                case 1: DecodeStream(); break;
+                case 2: LoadQuantTables(); break;
+                case 3: LoadScaleTable(); break;
             }
-            else
-                _parameters.Add(value);
-
-            _remaining--;
-            if (_remaining == 0)
-            {
-                if (_command == 1) DecodeStream();
-                else if (_command == 2) LoadQuantTables();
-                else if (_command == 3) LoadScaleTable();
-            }
+            _params.Clear();
         }
 
         private void LoadQuantTables()
         {
-            int count = Math.Min(_parameters.Count, 128);
-            for (int i = 0; i < Math.Min(64, count); i++) _quantLuma[i] = (byte)_parameters[i];
-            for (int i = 64; i < count; i++) _quantChroma[i - 64] = (byte)_parameters[i];
+            for (int i = 0; i < 64; i++) _quantLuma[i] = GetByte(i);
+            if (_params.Count >= 32)
+                for (int i = 0; i < 64; i++) _quantChroma[i] = GetByte(64 + i);
+        }
+
+        private byte GetByte(int index)
+        {
+            return (byte)(_params[index >> 2] >> ((index & 3) * 8));
         }
 
         private void LoadScaleTable()
         {
-            for (int i = 0; i < 64 && i < _parameters.Count; i++) _scale[i] = (short)_parameters[i];
+            for (int i = 0; i < 64; i++)
+                _scale[i] = (short)(_params[i >> 1] >> ((i & 1) * 16));
         }
+
+        // ------------------------------------------------------------ decode
 
         private void DecodeStream()
         {
-            int position = 0;
-            while (position < _parameters.Count)
+            int total = _params.Count * 2;
+            ushort[] hw = new ushort[total];
+            for (int i = 0; i < _params.Count; i++)
             {
-                int[][] blocks = new int[6][];
-                for (int block = 0; block < 6; block++)
+                hw[i * 2] = (ushort)_params[i];
+                hw[i * 2 + 1] = (ushort)(_params[i] >> 16);
+            }
+
+            int pos = 0;
+            bool color = _outputDepth >= 2;
+            while (pos < total)
+            {
+                if (color)
                 {
-                    blocks[block] = DecodeBlock(ref position, block >= 4 ? _quantChroma : _quantLuma);
-                    if (blocks[block] == null) return;
+                    bool ok = true;
+                    for (int b = 0; b < 6 && ok; b++)
+                        ok = DecodeBlock(hw, ref pos, _blocks[b], b < 2 ? _quantChroma : _quantLuma);
+                    if (!ok) return;
+                    EmitColorMacroblock();
                 }
-                EmitMacroblock(blocks);
+                else
+                {
+                    if (!DecodeBlock(hw, ref pos, _blocks[0], _quantLuma)) return;
+                    EmitMonoBlock(_blocks[0]);
+                }
             }
-        }
-
-        private int[] DecodeBlock(ref int position, byte[] quant)
-        {
-            if (position >= _parameters.Count) return null;
-            int[] coefficients = new int[64];
-            ushort first = _parameters[position++];
-            if (first == EndBlock) return Idct(coefficients);
-
-            int qscale = (first >> 10) & 0x3F;
-            coefficients[0] = Sign10(first & 0x3FF) * (qscale == 0 ? 2 : quant[0]);
-            int zig = 0;
-            while (zig < 63 && position < _parameters.Count)
-            {
-                ushort code = _parameters[position++];
-                if (code == EndBlock) break;
-                int run = (code >> 10) & 0x3F;
-                zig += run + 1;
-                if (zig >= 64) break;
-                int value = Sign10(code & 0x3FF);
-                int scale = qscale == 0 ? 2 : quant[ZigZag[zig]] * qscale;
-                coefficients[ZigZag[zig]] = value * scale / 8;
-            }
-            return Idct(coefficients);
         }
 
         private static int Sign10(int value)
@@ -213,106 +218,152 @@ namespace oraISO.Emulation.Peripherals
             return (value & 0x200) != 0 ? value - 0x400 : value;
         }
 
-        private static int[] Idct(int[] coefficients)
+        private bool DecodeBlock(ushort[] hw, ref int pos, int[] block, byte[] quant)
         {
-            var output = new int[64];
-            for (int y = 0; y < 8; y++)
+            // lewati padding sebelum blok
+            while (pos < hw.Length && hw[pos] == EndBlock) pos++;
+            if (pos >= hw.Length) return false;
+
+            Array.Clear(block, 0, 64);
+            ushort n = hw[pos++];
+            int qscale = (n >> 10) & 0x3F;
+            int k = 0;
+            int val = Sign10(n & 0x3FF) * quant[0];
+
+            for (;;)
+            {
+                if (qscale == 0) val = Sign10(n & 0x3FF) * 2;
+                if (val < -0x400) val = -0x400;
+                else if (val > 0x3FF) val = 0x3FF;
+                if (qscale > 0) block[ZigZag[k]] = val;
+                else block[k] = val;
+
+                if (pos >= hw.Length) break;
+                n = hw[pos++];
+                k += ((n >> 10) & 0x3F) + 1;
+                if (k > 63) break;
+                val = (Sign10(n & 0x3FF) * quant[k] * qscale + 4) / 8;
+            }
+
+            InverseDct(block);
+            return true;
+        }
+
+        private void InverseDct(int[] block)
+        {
+            // pass 1: baris (frekuensi horizontal u -> posisi x)
+            for (int v = 0; v < 8; v++)
+            {
                 for (int x = 0; x < 8; x++)
                 {
                     double sum = 0;
-                    for (int v = 0; v < 8; v++)
-                        for (int u = 0; u < 8; u++)
-                        {
-                            double cu = u == 0 ? 0.7071067811865476 : 1.0;
-                            double cv = v == 0 ? 0.7071067811865476 : 1.0;
-                            sum += cu * cv * coefficients[v * 8 + u] * Cosine[x, u] * Cosine[y, v];
-                        }
-                    output[y * 8 + x] = (int)Math.Round(sum / 4.0);
+                    for (int u = 0; u < 8; u++) sum += block[v * 8 + u] * Idct[x, u];
+                    _row[x] = sum;
                 }
-            return output;
-        }
-
-        private void EmitMacroblock(int[][] blocks)
-        {
-            if (_outputDepth <= 1)
-            {
-                EmitMono(blocks[0]);
-                return;
+                for (int x = 0; x < 8; x++) _tmp[v * 8 + x] = (int)Math.Round(_row[x] * 1024.0);
             }
-
-            var bytes = new List<byte>();
-            for (int block = 0; block < 4; block++)
+            // pass 2: kolom (frekuensi vertikal v -> posisi y)
+            for (int x = 0; x < 8; x++)
             {
-                int blockX = (block & 1) * 8;
-                int blockY = (block >> 1) * 8;
                 for (int y = 0; y < 8; y++)
-                    for (int x = 0; x < 8; x++)
-                    {
-                        int px = blockX + x;
-                        int py = blockY + y;
-                        int chromaIndex = (py >> 1) * 8 + (px >> 1);
-                        int yy = blocks[block][y * 8 + x] + 128;
-                        int cb = blocks[5][chromaIndex];
-                        int cr = blocks[4][chromaIndex];
-                        int r = Clamp8(yy + (1436 * cr >> 10));
-                        int g = Clamp8(yy - (352 * cb >> 10) - (731 * cr >> 10));
-                        int b = Clamp8(yy + (1815 * cb >> 10));
-
-                        if (_outputDepth == 3)
-                        {
-                            ushort color = (ushort)((r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10));
-                            if (_setBit15) color |= 0x8000;
-                            bytes.Add((byte)color);
-                            bytes.Add((byte)(color >> 8));
-                        }
-                        else
-                        {
-                            bytes.Add((byte)r);
-                            bytes.Add((byte)g);
-                            bytes.Add((byte)b);
-                        }
-                    }
-            }
-            EnqueueBytes(bytes);
-        }
-
-        private void EmitMono(int[] block)
-        {
-            var bytes = new List<byte>();
-            if (_outputDepth == 1)
-                for (int i = 0; i < 64; i++) bytes.Add((byte)Clamp8(block[i] + 128));
-            else
-                for (int i = 0; i < 64; i += 2)
                 {
-                    int a = Clamp8(block[i] + 128) >> 4;
-                    int b = Clamp8(block[i + 1] + 128) >> 4;
-                    bytes.Add((byte)(a | (b << 4)));
+                    double sum = 0;
+                    for (int v = 0; v < 8; v++) sum += _tmp[v * 8 + x] * Idct[y, v];
+                    int r = (int)Math.Round(sum / 1024.0);
+                    block[y * 8 + x] = r < -128 ? -128 : (r > 127 ? 127 : r);
                 }
-            EnqueueBytes(bytes);
+            }
         }
 
-        private void EnqueueBytes(List<byte> bytes)
+        private void EmitColorMacroblock()
         {
-            for (int i = 0; i < bytes.Count; i += 4)
+            int[] cr = _blocks[0];
+            int[] cb = _blocks[1];
+            bool depth24 = _outputDepth == 2;
+            int bias = _signedOutput ? 0 : 128;
+
+            for (int y = 0; y < 16; y++)
             {
-                uint word = 0;
-                for (int j = 0; j < 4 && i + j < bytes.Count; j++)
-                    word |= (uint)bytes[i + j] << (j * 8);
+                for (int x = 0; x < 16; x++)
+                {
+                    int blockIndex = 2 + (y >> 3) * 2 + (x >> 3);
+                    int yy = _blocks[blockIndex][(y & 7) * 8 + (x & 7)];
+                    int ci = (x >> 1) + (y >> 1) * 8;
+                    int rr = cr[ci];
+                    int bb = cb[ci];
+                    int gg = (int)(-0.3437f * bb + -0.7143f * rr);
+                    rr = (int)(1.402f * rr);
+                    bb = (int)(1.772f * bb);
+
+                    int r = Clamp(yy + rr) + bias;
+                    int g = Clamp(yy + gg) + bias;
+                    int b = Clamp(yy + bb) + bias;
+
+                    if (depth24)
+                    {
+                        int o = (y * 16 + x) * 3;
+                        _pixels[o] = (byte)r;
+                        _pixels[o + 1] = (byte)g;
+                        _pixels[o + 2] = (byte)b;
+                    }
+                    else
+                    {
+                        int color = ((r & 0xFF) >> 3) | (((g & 0xFF) >> 3) << 5) | (((b & 0xFF) >> 3) << 10);
+                        if (_setBit15) color |= 0x8000;
+                        int o = (y * 16 + x) * 2;
+                        _pixels[o] = (byte)color;
+                        _pixels[o + 1] = (byte)(color >> 8);
+                    }
+                }
+            }
+
+            EnqueueBytes(_pixels, depth24 ? 768 : 512);
+        }
+
+        private void EmitMonoBlock(int[] block)
+        {
+            int bias = _signedOutput ? 0 : 128;
+            if (_outputDepth == 1)
+            {
+                for (int i = 0; i < 64; i++) _pixels[i] = (byte)(block[i] + bias);
+                EnqueueBytes(_pixels, 64);
+            }
+            else
+            {
+                for (int i = 0; i < 32; i++)
+                {
+                    int a = (block[i * 2] + bias) & 0xFF;
+                    int b = (block[i * 2 + 1] + bias) & 0xFF;
+                    _pixels[i] = (byte)((a >> 4) | ((b >> 4) << 4));
+                }
+                EnqueueBytes(_pixels, 32);
+            }
+        }
+
+        private void EnqueueBytes(byte[] bytes, int count)
+        {
+            StatMacroblocks++;
+            for (int i = 0; i < count; i += 4)
+            {
+                uint word = (uint)bytes[i] | ((uint)bytes[i + 1] << 8) | ((uint)bytes[i + 2] << 16) | ((uint)bytes[i + 3] << 24);
                 _output.Enqueue(word);
             }
         }
 
-        private static int Clamp8(int value)
+        private static int Clamp(int value)
         {
-            return value < 0 ? 0 : (value > 255 ? 255 : value);
+            return value < -128 ? -128 : (value > 127 ? 127 : value);
         }
 
-        private static double[,] BuildCosine()
+        private static double[,] BuildIdct()
         {
             var table = new double[8, 8];
             for (int x = 0; x < 8; x++)
                 for (int u = 0; u < 8; u++)
-                    table[x, u] = Math.Cos((2 * x + 1) * u * Math.PI / 16.0);
+                {
+                    double c = u == 0 ? 0.7071067811865476 : 1.0;
+                    table[x, u] = c * 0.5 * Math.Cos((2 * x + 1) * u * Math.PI / 16.0);
+                }
             return table;
         }
     }

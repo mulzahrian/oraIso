@@ -1,7 +1,10 @@
 ﻿namespace oraISO.Emulation
 {
     /// <summary>
-    /// DMA PS1 (0x1F801080..0x1F8010F4). Transfer dilakukan instan saat channel dipicu.
+    /// DMA PS1 (0x1F801080..0x1F8010F4). Data dipindahkan seketika saat channel dipicu, tetapi
+    /// penyelesaian (CHCR busy bit 24 turun + flag/IRQ DICR) ditunda sesuai perkiraan lama transfer.
+    /// Tanpa penundaan, IRQ selesai-DMA datang sebelum game sempat menyetel flag "sedang transfer"
+    /// sehingga game bisa menunggu selamanya.
     /// Channel: 0 MDEC-in, 1 MDEC-out, 2 GPU, 3 CD-ROM, 4 SPU, 5 PIO, 6 OTC.
     /// </summary>
     public sealed class Dma
@@ -10,6 +13,7 @@
         private readonly uint[] _madr = new uint[7];
         private readonly uint[] _bcr = new uint[7];
         private readonly uint[] _chcr = new uint[7];
+        private readonly int[] _delay = new int[7];     // sisa cycle sampai transfer dianggap selesai
         private uint _dpcr = 0x07654321;
         private uint _dicr;
         private bool _masterPrev;
@@ -17,6 +21,21 @@
         public Dma(Bus bus)
         {
             _bus = bus;
+        }
+
+        // statistik untuk log diagnostik
+        public readonly int[] StatRuns = new int[7];
+        public readonly long[] StatWords = new long[7];
+
+        public void ResetStats()
+        {
+            for (int i = 0; i < 7; i++) { StatRuns[i] = 0; StatWords[i] = 0; }
+        }
+
+        public string DescribeState()
+        {
+            return "dpcr=" + _dpcr.ToString("X8") + " dicr=" + _dicr.ToString("X8") +
+                   " chcr1=" + _chcr[1].ToString("X8") + " chcr2=" + _chcr[2].ToString("X8");
         }
 
         public uint Read(uint off)
@@ -66,6 +85,22 @@
                 // bit 24-30 = flag, ditulis 1 untuk clear
                 _dicr = (v & 0x00FF803Fu) | (_dicr & 0x7F000000u & ~(v & 0x7F000000u));
                 UpdateIrq();
+            }
+        }
+
+        /// <summary>Dipanggil tiap batch emulasi untuk menyelesaikan transfer yang tertunda.</summary>
+        public void Tick(int cycles)
+        {
+            for (int ch = 0; ch < 7; ch++)
+            {
+                if (_delay[ch] <= 0) continue;
+                _delay[ch] -= cycles;
+                if (_delay[ch] <= 0)
+                {
+                    _delay[ch] = 0;
+                    _chcr[ch] &= ~0x11000000u;
+                    Complete(ch);
+                }
             }
         }
 
@@ -123,12 +158,15 @@
                 words = (int)((bcr & 0xFFFF) * (bcr >> 16));
             }
 
+            int cyclesPerWord = 1;
+
             switch (ch)
             {
                 case 2: // GPU
+                    cyclesPerWord = 2;
                     if (sync == 2)
                     {
-                        RunLinkedList(addr);
+                        words = RunLinkedList(addr);
                     }
                     else if (fromRam)
                     {
@@ -149,6 +187,7 @@
                     break;
 
                 case 3: // CD-ROM -> RAM
+                    cyclesPerWord = 24;
                     for (int i = 0; i < words; i++)
                     {
                         WriteRam(addr, _bus.CdRom.ReadDataWord());
@@ -181,11 +220,8 @@
                     }
                     break;
 
-                case 5:
-                default:
-                    break;
-
                 case 4: // SPU: RAM -> SPU atau SPU -> RAM
+                    cyclesPerWord = 4;
                     for (int i = 0; i < words; i++)
                     {
                         if (fromRam) _bus.Spu.WriteDmaWord(ReadRam(addr));
@@ -193,25 +229,39 @@
                         addr = (addr + step) & 0x1FFFFC;
                     }
                     break;
+
+                default:
+                    break;
             }
 
-            _madr[ch] = addr;
-            _chcr[ch] &= ~0x11000000u;
-            Complete(ch);
+            if (ch != 2 || sync != 2) _madr[ch] = addr;
+            StatRuns[ch]++;
+            StatWords[ch] += words;
+
+            // transfer dianggap selesai setelah beberapa cycle; bit trigger (28) langsung turun
+            _chcr[ch] &= ~0x10000000u;
+            long total = (long)words * cyclesPerWord;
+            if (total < 64) total = 64;
+            if (total > 4000000) total = 4000000;
+            _delay[ch] = (int)total;
         }
 
-        private void RunLinkedList(uint addr)
+        /// <summary>Menjalankan linked list ke GPU. Mengembalikan jumlah word yang diproses.</summary>
+        private int RunLinkedList(uint addr)
         {
             uint a = addr & 0x1FFFFC;
+            int processed = 0;
             for (int guard = 0; guard < 0x40000; guard++)
             {
                 uint header = ReadRam(a);
                 int n = (int)(header >> 24);
                 for (int i = 1; i <= n; i++)
                     _bus.Gpu.Gp0(ReadRam(a + (uint)(i * 4)));
+                processed += n + 1;
                 if ((header & 0x800000) != 0) break;
                 a = header & 0x1FFFFC;
             }
+            return processed;
         }
     }
 }
